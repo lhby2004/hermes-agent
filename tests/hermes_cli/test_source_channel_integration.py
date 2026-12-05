@@ -4,6 +4,10 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import subprocess
+import os
+import stat
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -51,7 +55,7 @@ def source(tmp_path, monkeypatch):
     monkeypatch.setattr(update_cmd, "_resolve_update_options", lambda *_: opts)
     monkeypatch.setattr(update_cmd, "_begin_update_receipt_and_plan", lambda *_: None)
     monkeypatch.setattr(main, "_run_pre_update_backup", lambda *_: None)
-    monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda: None)
+    monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda **_: None)
     monkeypatch.setattr(update_cmd, "_prepare_git_command", lambda **_: (False, ["git"], False))
     return SimpleNamespace(home=home, origin=origin, root=checkout, commits=commits, parser=parser)
 
@@ -362,8 +366,34 @@ def test_retirement_refuses_to_downgrade_newer_source(
     git(source.root, "checkout", "--detach", source.commits[2])
     if transport == "shallow":
         import shutil
-        shutil.rmtree(source.root)
-        git(source.root.parent, "clone", "--depth=1", source.origin.as_uri(), str(source.root))
+        # git writes its loose objects READ-ONLY (mode 444). On POSIX deleting a read-only file
+        # only needs write permission on its DIRECTORY, so rmtree succeeds; on Windows the file's
+        # own read-only attribute blocks the delete and rmtree fails with
+        # "PermissionError: [WinError 5]". Clear the attribute on the way down, then delete.
+        def _on_rmtree_error(func, path, exc_info):
+            if isinstance(exc_info[1], PermissionError):
+                try:
+                    os.chmod(path, stat.S_IWRITE)
+                except OSError:
+                    pass
+                try:
+                    func(path)
+                    return
+                except PermissionError:
+                    time.sleep(0.2)
+                    try:
+                        func(path)
+                        return
+                    except PermissionError:
+                        pass
+            raise exc_info[1]
+
+        shutil.rmtree(source.root, onerror=_on_rmtree_error)
+        # A ``file://`` URI works as a git clone source on POSIX, but on Windows git reads
+        # ``file:///H:/tmp/x`` as the path ``/H:/tmp/x`` (the leading slash is part of the
+        # path there) and the clone fails. The drive-letter path is what git expects here.
+        origin_url = source.origin.as_posix() if sys.platform == "win32" else source.origin.as_uri()
+        git(source.root.parent, "clone", "--depth=1", origin_url, str(source.root))
     if transport == "zip":
         (source.root / "pyproject.toml").write_text('[project]\nversion = "1.2.2"\n')
         monkeypatch.setattr(update_cmd, "_prepare_git_command", lambda **_: (True, ["git"], False))

@@ -1257,7 +1257,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     # Delta-sink claim for the CURRENT physical attempt (None until the stream opens). A newer attempt that
     # claims the sink supersedes this token; that only silences OUR live callbacks — consumption continues,
     # because stopping here handed the gateway a "completed" response missing its tail (#69486).
-    writer_token: dict[str, Any] = {"value": None, "raw_stream": None, "superseded_logged": False}
+    writer_token = {"value": None, "raw_stream": None, "superseded_logged": False}
 
     def _request_is_current() -> bool:
         return request_token is None or getattr(agent, "_active_codex_stream_request_token", None) is request_token
@@ -1464,6 +1464,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     metadata={"api_mode": "codex_responses", "call_role": call_role, "retry_count": attempt,
                               "api_request_id": getattr(agent, "_current_api_request_id", None)},
                     defer_logical_completion=True,
+                    cancelled=lambda: bool(agent._interrupt_requested),
                 )
                 final = _consume_codex_event_stream(
                     event_stream, model=model, on_text_delta=_fenced(_on_text_delta),

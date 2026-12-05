@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway.kanban_watchers_common import _board_slugs, _cap_int, _positive_int_setting, logger
+from gateway.kanban_watchers_common import _board_slugs, _cap_int, logger
 
 
 def _kbc():
@@ -36,16 +36,22 @@ class _DispatcherSettings:
     The concurrency caps (``max_spawn``, ``max_in_progress``,
     ``max_in_progress_per_profile``) are re-read every tick by
     :meth:`_KanbanDispatcher.refresh_caps`; everything else needs a restart.
+
+    A cap field may hold :class:`_UntrustedCap` instead of an int: the config
+    set the key to something that cannot be parsed. That is *not* the ``None``
+    "unset / no cap" case — while any field holds the marker the dispatcher
+    refuses to dispatch, so an unusable value cannot silently lift a cap.
     """
 
     interval: float
     max_spawn: Any
-    max_in_progress: Optional[int]
+    max_in_progress: Any
     failure_limit: int
     stale_timeout_seconds: int
     reconcile_orphans: bool
     default_assignee: Optional[str]
-    max_in_progress_per_profile: Optional[int]
+    max_in_progress_per_profile: Any
+    provider_concurrency: Optional[dict] = None
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -58,22 +64,29 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         interval = 60.0
     interval = max(interval, 1.0)  # sanity floor — tighter than this is a footgun
 
-    max_spawn = kanban_cfg.get("max_spawn")
-    if max_spawn is not None:
-        logger.info("kanban dispatcher: max_spawn=%s", max_spawn)
+    # Parsed, not raw: a string here used to reach ``dispatch_once`` and raise
+    # on every tick (``running >= "many"``). 0 stays a deliberate pause; any
+    # other unparsable value is returned as ``_UntrustedCap`` and blocks
+    # dispatch until the config is fixed (see :func:`_cap_at_boot`).
+    max_spawn = _spawn_cap_at_boot(kanban_cfg)
 
     # Cap simultaneously running tasks so slow workers don't pile up and time
     # out. Explicit config wins; otherwise a memory-derived default (unbounded
     # fan-out swap-thrashes small hosts), or None where total memory can't be read.
-    max_in_progress = _positive_int_setting(kanban_cfg, "max_in_progress")
-    effective_max_in_progress = _kbd().resolve_max_in_progress(max_in_progress)
-    if max_in_progress is None and effective_max_in_progress is not None:
-        logger.info(
-            "kanban dispatcher: kanban.max_in_progress unset; using "
-            "memory-derived default max_in_progress=%d "
-            "(set kanban.max_in_progress in config.yaml to override)",
-            effective_max_in_progress,
-        )
+    max_in_progress = _cap_at_boot("max_in_progress", kanban_cfg.get("max_in_progress"))
+    if isinstance(max_in_progress, _UntrustedCap):
+        # No trusted read yet, so there is no default to derive either: carry
+        # the marker through and let the dispatcher refuse to run.
+        effective_max_in_progress: Any = max_in_progress
+    else:
+        effective_max_in_progress = _kbd().resolve_max_in_progress(max_in_progress)
+        if max_in_progress is None and effective_max_in_progress is not None:
+            logger.info(
+                "kanban dispatcher: kanban.max_in_progress unset; using "
+                "memory-derived default max_in_progress=%d "
+                "(set kanban.max_in_progress in config.yaml to override)",
+                effective_max_in_progress,
+            )
 
     raw_failure_limit = kanban_cfg.get("failure_limit", kb.DEFAULT_FAILURE_LIMIT)
     try:
@@ -118,7 +131,17 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         default_assignee=default_assignee,
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
-        max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        max_in_progress_per_profile=_cap_at_boot(
+            "max_in_progress_per_profile", kanban_cfg.get("max_in_progress_per_profile")
+        ),
+        # Per-provider concurrency budget (#123654): raw mapping flows through
+        # (normalized per tick in dispatch_once); None = no provider budgets.
+        # Unlike the numeric caps this is NOT a cap marker: a mapping is either
+        # a mapping or nothing, so it never needs the _UntrustedCap treatment.
+        provider_concurrency=(
+            kanban_cfg.get("provider_concurrency")
+            if isinstance(kanban_cfg.get("provider_concurrency"), dict) else None
+        ),
     )
 
 
@@ -126,14 +149,85 @@ class _UntrustedCapRead(Exception):
     """This tick's config read cannot replace the live caps; the message names why."""
 
 
+class _UntrustedCap:
+    """Marker for a cap that is *explicitly set but unparsable* at boot.
+
+    ``None`` means "key absent / no cap" everywhere in Hermes. Reusing it for a
+    junk value was the bug: the CLI only prints "no cap", but the gateway reads
+    ``None`` as "unbounded" and dispatches without a limit. This marker keeps
+    the two states distinct so a typo cannot lift a written cap.
+
+    It is immutable identity; ``refresh_caps`` replaces it with a real int as
+    soon as one trusted read lands, which is what resumes dispatch.
+    """
+
+    __slots__ = ("key", "raw")
+
+    def __init__(self, key: str, raw: Any) -> None:
+        self.key = key
+        self.raw = raw
+
+    def __repr__(self) -> str:
+        return f"<untrusted kanban.{self.key}={self.raw!r}>"
+
+    def __deepcopy__(self, memo: dict) -> _UntrustedCap:
+        return self
+
+
+def _cap_at_boot(key: str, raw: Any) -> Any:
+    """One cap resolved at boot; an explicitly-present junk value stays untrusted.
+
+    Absent (``None``) is "unset" and matches the CLI/dashboard meaning. A value
+    that cannot be parsed is *not* read as unset: :class:`_UntrustedCap` is
+    returned instead, and the dispatcher refuses to dispatch while any cap
+    holds it. Reading junk as unset installed "no cap" and dispatched unlimited
+    (silent), while the frozen HEAD at least stopped that board — this is the
+    fail-closed middle ground.
+
+    Boot cannot raise into the gateway's watcher loop, so the error is logged
+    once here and the marker carries the refusal to the tick path. A later
+    trusted read replaces the marker and dispatch resumes.
+    """
+    value = _cap_int(raw)
+    if raw is not None and value is None:
+        logger.error(
+            "kanban dispatcher: kanban.%s=%r is not an integer >= 1; NOT dispatching "
+            "until it is fixed (an unusable cap must not lift the limit)",
+            key,
+            raw,
+        )
+        return _UntrustedCap(key, raw)
+    if value is not None:
+        logger.info("kanban dispatcher: %s=%d", key, value)
+    return value
+
+
+def _spawn_cap_at_boot(kanban_cfg: dict) -> Any:
+    """``max_spawn`` resolved once at boot: an explicit ``0`` stays a pause.
+
+    Every other unparsable value is returned as :class:`_UntrustedCap` (see
+    :func:`_cap_at_boot`) rather than read as "unset": the CLI's "unset" only
+    prints "no cap", but the gateway's "unset" dispatches without a limit, so
+    the two only agree at the parsing layer, not in consequences.
+    """
+    raw = kanban_cfg.get("max_spawn")
+    # ``dispatch_once`` stops spawning once ``running >= max_spawn``, so a 0 must
+    # arrive as 0: reading it as "unset" would resume spawning.
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw == 0:
+        logger.info("kanban dispatcher: max_spawn=0 (spawning paused)")
+        return 0
+    return _cap_at_boot("max_spawn", raw)
+
+
 def _spawn_cap(raw: Any) -> Optional[int]:
-    # bool is an int subclass, and ``max_spawn: yes`` is a typo, not a cap of 1.
-    if raw is None or (isinstance(raw, int) and not isinstance(raw, bool)):
-        return raw
-    raise _UntrustedCapRead(f"kanban.max_spawn={raw!r} is not an integer")
+    """Live ``max_spawn``: the shared value rule, except that ``0`` is a pause."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw == 0:
+        return 0
+    return _positive_cap("max_spawn", raw)
 
 
 def _positive_cap(key: str, raw: Any) -> Optional[int]:
+    """One cap through the shared reader; an unparsable value is untrusted, not "unset"."""
     value = _cap_int(raw)
     if raw is not None and value is None:
         raise _UntrustedCapRead(f"kanban.{key}={raw!r} is not an integer >= 1")
@@ -209,12 +303,30 @@ class _KanbanDispatcher:
         A frozen boot snapshot meant editing ``kanban.max_in_progress`` needed a
         gateway restart, and a restart strands in-flight workers. A removed key
         returns to its boot meaning (``max_spawn`` unset, the memory-derived
-        ``max_in_progress`` default, no per-profile cap). A read that cannot be
+        ``max_in_progress`` default, no per-profile cap). Values resolve through
+        the same reader the CLI and the dashboard use (``_cap_int``), so a bool
+        is a cap of 1 on every entry point rather than a gateway-only rejection;
+        ``max_spawn: 0`` keeps its pause meaning here. A read that cannot be
         trusted keeps every current cap: an unreadable or empty file (an editor
         mid-save truncates before it writes, and the loader's defaults would
         lift a ``max_spawn: 0`` pause), a ``kanban`` section that is not a
         mapping, or a cap that is not a valid number (a string ``max_spawn``
-        made every tick raise). Warned once per bad stretch, not per tick.
+        made every tick raise) — a one-shot dispatch has no last good cap to
+        keep, so it reads those as "unset" instead.
+
+        ``max_spawn`` is a PER-DISPATCH cap (how many workers one dispatch may
+        start), so it is consumed by every path that passes ``max_spawn`` to
+        ``dispatch_once``: this gateway tick, the standalone daemon, the
+        one-shot CLI and the dashboard nudge. All four read it through the
+        shared reader (``configured_max_spawn``), so an integer 0 pauses all
+        of them; the daemon and the CLI take an explicit argument first, the
+        dashboard takes an explicit ``?max=`` first.
+
+        "Keep the current caps" never means "keep a junk boot value as no cap":
+        a cap that was unparsable at boot holds ``_UntrustedCap``, not ``None``,
+        so every skipped re-read keeps the dispatcher refusing to run. The
+        first trusted read replaces the marker (this loop) and dispatch resumes.
+        Warned once per bad stretch, not per tick.
         """
         try:
             live = _live_caps(load_config)
@@ -270,12 +382,28 @@ class _KanbanDispatcher:
         self.disabled_corrupt_boards.pop(slug, None)
         return True
 
+    def untrusted_caps(self) -> tuple[str, ...]:
+        """Names of caps whose value is explicitly set but unparsable.
+
+        Non-empty means the boot read could not install a real cap: refuse to
+        dispatch instead of running with ``None`` (which ``dispatch_once``
+        reads as "no cap"). Cleared by the first trusted ``refresh_caps``.
+        """
+        return tuple(
+            key for key in _LIVE_CAP_PARSERS
+            if isinstance(getattr(self.settings, key), _UntrustedCap)
+        )
+
     def tick_once_for_board(self, slug: str) -> Optional[object]:
         """Run one dispatch_once for a specific board.
 
         The per-board DB is opened explicitly so boards never share a
-        connection or claim across each other.
+        connection or claim across each other. While a cap is untrusted the
+        tick is a no-op: no connection is opened and nothing is dispatched
+        (the boot path already logged the offending key once).
         """
+        if self.untrusted_caps():
+            return None
         conn = None
         fingerprint = self.board_db_fingerprint(slug)
         if not self._quarantine_lifted(slug, fingerprint):

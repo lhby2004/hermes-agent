@@ -25,8 +25,9 @@ from agent.message_sanitization import serialized_messages_bytes
 from agent.model_metadata import (
     get_context_length_from_provider_error, is_output_cap_error,
     parse_available_output_tokens_from_error,
+    parse_llamacpp_measured_rejection,
 )
-from agent.process_transport import is_local_server
+from agent.process_transport import is_llamacpp_endpoint, is_local_server
 from agent.turn_failure_copy import site_copy, stamp_failure
 from agent.turn_retry_state import TurnRetryState
 
@@ -211,10 +212,23 @@ class _Recovery(OverflowVerdict):
 
     def request_tokens(self) -> int:
         """Overhead-aware request size (msgs + tools + system) so LCM forced-overflow
-        recovery arms on the TRUE request, not the tool-blind message count."""
+        recovery arms on the TRUE request, not the tool-blind message count.
+
+        Server-calibrated (t_523d9ba1): once the provider has MEASURED this conversation's
+        prompt (``agent.last_provider_prompt_tokens``), the ±30% estimator is scaled toward
+        that figure (clamped 0.5–2.0x) on the first call and kept stable after, so overflow
+        math stops running on a guess the server already settled."""
         from agent.model_metadata import estimate_request_tokens_rough
 
-        return estimate_request_tokens_rough(self.api_messages, tools=self.agent.tools or None)
+        raw = estimate_request_tokens_rough(self.api_messages, tools=self.agent.tools or None)
+        measured = getattr(self.agent, "last_provider_prompt_tokens", None)
+        if measured and raw:
+            scale = getattr(self.agent, "_prompt_estimate_scale", None)
+            if scale is None:
+                scale = min(2.0, max(0.5, measured / raw))
+                self.agent._prompt_estimate_scale = scale
+            return int(raw * scale)
+        return raw
 
 
 def _recover_payload_too_large(st: _Recovery, _retry: TurnRetryState) -> OverflowVerdict:
@@ -400,14 +414,24 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
     # > 200000" is the server's count and beats the local estimate. Local endpoints only: a hosted
     # route has no shared slot, so the same rejection means its real window is smaller than the one
     # Hermes assumes, and "wait and /retry" would fail identically forever; compress instead.
+    #
+    # llama.cpp is the ONE exception (t_523d9ba1, observation 0348): its 500 form
+    # "Context size has been exceeded." quotes no measurement AND is not a size verdict — the
+    # identical payload succeeds on a later send (measured 2026-11-29: 40,000 tokens 500, then
+    # the same payload 200 OK). Skipping compression there re-sends the SAME payload, which
+    # reproduces the same failure; the server's KV-cache state has not changed. So for a
+    # llama.cpp endpoint the unmeasured rejection is compressed like a real overflow.
+    # The upstream rule above is otherwise kept VERBATIM for every other endpoint.
     window = agent.context_compressor.context_length
     request_tokens = st.request_tokens() + max(0, int(getattr(agent, "max_tokens", 0) or 0))
-    if (
+    skip_compression = (
         is_local_server(agent.base_url, agent.provider)
         and not re.search(r"\d{4,}", error_msg)
+        and not is_llamacpp_endpoint(agent.base_url, agent.provider)
         and isinstance(window, int) and window > 0
         and request_tokens < window * _UNEXPLAINED_REJECTION_FRACTION
-    ):
+    )
+    if skip_compression:
         return st.fail_turn(
             site_copy("server_context_rejection", model=agent.model, tokens=request_tokens, window=window),
             notices=(
@@ -423,6 +447,24 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
             compression_exhausted=False, reason=FailoverReason.server_error.value, retryable=True,
         )
 
+    # llama.cpp's own numbering, when it reports one (400 form): the server measured the
+    # prompt, so its number beats the local estimate. Written back to the token ledger so the
+    # next overflow decision starts from the server's count, not a ±30% guess (t_523d9ba1).
+    measured = parse_llamacpp_measured_rejection(error_msg)
+    if measured is not None:
+        agent.last_provider_prompt_tokens = measured[0]
+    # One structured line per rejection: server form / self-computed tokens / server-measured
+    # prompt / compression decision, so a single failure line shows all four (t_523d9ba1).
+    logger.warning(
+        "%sContext-rejection decision: server_form=%s self_tokens=%s n_prompt_tokens=%s compression=%s | %s",
+        agent.log_prefix,
+        f"measured({measured[0]:,})" if measured else "unmeasured",
+        f"{request_tokens:,}",
+        f"{measured[0]:,}" if measured else "none",
+        "skipped" if skip_compression else "runs",
+        error_msg[:160],
+    )
+
     exhausted = st.count_attempt()
     if exhausted is not None:
         return exhausted
@@ -430,7 +472,8 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
         tokens=st.approx_tokens, attempt=st.compression_attempts, cap=st.max_compression_attempts,
     ))
 
-    deferred, shrank, new_tokens = st.compress_scored_by_tokens(st.request_tokens(), fail_on_timeout=True)
+    pre_tokens = st.request_tokens()
+    deferred, shrank, new_tokens = st.compress_scored_by_tokens(pre_tokens, fail_on_timeout=True)
     if deferred is not None:
         return deferred
     st.approx_tokens = new_tokens
@@ -438,6 +481,13 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
         time.sleep(2)  # Brief pause between compression retries
         # Rebuild the full request and force normal preflight to honor it; message
         # count alone doesn't prove system/tool-inclusive pressure fell.
+        # P1-a (t_523d9ba1): log before/after request size so the retried payload is
+        # provably DIFFERENT from the rejected one — an identical retry is the death
+        # loop this branch exists to prevent.
+        logger.warning(
+            "%sCompression retry: request tokens before=%s after=%s (delta %s); retrying with changed payload",
+            agent.log_prefix, f"{pre_tokens:,}", f"{new_tokens:,}", f"-{max(0, pre_tokens - new_tokens):,}",
+        )
         st.provider_overflow_recovery_pending = True
         _retry.restart_with_compressed_messages = True
         return st.done("break")

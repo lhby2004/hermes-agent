@@ -35,30 +35,48 @@ def update_tree(tmp_path, monkeypatch):
     git(origin, 'init', '-q', '-b', 'main')
     git(origin, 'config', 'user.name', 'Fixture')
     git(origin, 'config', 'user.email', 'fixture@example.invalid')
-    (origin / 'content.txt').write_text('base\n', encoding='utf-8')
-    (origin / '.gitignore').write_text('.bytecode-fingerprint\n', encoding='utf-8')
+    # The real repo pins every text file to LF via .gitattributes (`* text=auto`); this
+    # fixture's repo has no .gitattributes, so git falls back to its built-in default for
+    # the platform — `core.autocrlf=true` on Windows — and checks the blob out as CRLF.
+    # A test that compares `git show` output against a file written with '\n' then fails on
+    # the line ending rather than on the thing it is testing. GIT_CONFIG_GLOBAL above points
+    # at an empty file, so the built-in default is what applies; pin it to the repo's own.
+    git(origin, 'config', 'core.autocrlf', 'false')
+    # write_bytes, not write_text: on Windows a text-mode write converts '\n' to '\r\n',
+    # so the fixture's own files would be committed with CRLF and every later comparison against
+    # `git show` (which reports the stored blob) would differ on the line ending alone. The real
+    # repository keeps every text file at LF via .gitattributes (`* text=auto`).
+    (origin / 'content.txt').write_bytes(b'base\n')
+    (origin / '.gitignore').write_bytes(b'.bytecode-fingerprint\n')
     git(origin, 'add', 'content.txt', '.gitignore')
     git(origin, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'base')
     git(origin, 'tag', 'v1.0.0')
     base = git(origin, 'rev-parse', 'HEAD')
     clone = tmp_path / 'install'
-    git(tmp_path, 'clone', '-q', str(origin), str(clone))
+    # ``-c core.autocrlf=false`` on the CLONE itself, not on the clone afterwards: a checkout
+    # converts the blob to the platform's line ending when it happens, so setting the config
+    # once the working tree already holds CRLF is too late. The real repo pins every text file
+    # to LF (``.gitattributes``: ``* text=auto``); this fixture repo has no .gitattributes, so
+    # git would fall back to its built-in default (true on Windows) and a ``git show``
+    # comparison against a file written with '\n' would fail on the line ending alone.
+    git(tmp_path, '-c', 'core.autocrlf=false', 'clone', '-q', str(origin), str(clone))
     git(clone, 'config', 'user.name', 'Fixture')
     git(clone, 'config', 'user.email', 'fixture@example.invalid')
+    git(clone, 'config', 'core.autocrlf', 'false')
     git(clone, 'checkout', '-qb', 'retained-branch')
     git(clone, 'tag', 'v1.1.0')  # A stale local tag must never choose the release.
-    (origin / 'content.txt').write_text('release\n', encoding='utf-8')
+    (origin / 'content.txt').write_bytes(b'release\n')
     git(origin, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'release')
     wanted = git(origin, 'rev-parse', 'HEAD')
     git(origin, '-c', 'tag.gpgSign=false', 'tag', '-a', 'v1.1.0', '-m', 'release')
-    (origin / 'content.txt').write_text('unreleased-main\n', encoding='utf-8')
+    (origin / 'content.txt').write_bytes(b'unreleased-main\n')
     git(origin, '-c', 'commit.gpgsign=false', 'commit', '-qam', 'unreleased')
     newer = git(origin, 'rev-parse', 'HEAD')
 
     monkeypatch.setattr(cli_main, 'PROJECT_ROOT', clone)
     monkeypatch.setattr(update_receipt, '_code_identity', lambda **_: {'commit': base})
     monkeypatch.setattr(cli_main, '_run_pre_update_backup', lambda *_: 'release-snapshot')
-    monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update', lambda: None)
+    monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update', lambda **_: None)
     resumed = []
     monkeypatch.setattr(cli_main, '_resume_windows_gateways_after_update', lambda state: resumed.append(state))
     monkeypatch.setattr(cli_main, '_install_hangup_protection', lambda **_: {'installed': False})
@@ -119,7 +137,7 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
         git(t.origin, 'reset', '--hard', t.wanted if case.startswith('fork-late') else t.base)
         if case.startswith(('fork-upstream', 'fork-late')) or case == 'check-upstream':
             upstream = t.origin.parent / 'upstream'
-            git(t.origin.parent, 'clone', '-q', str(t.origin), str(upstream))
+            git(t.origin.parent, '-c', 'core.autocrlf=false', 'clone', '-q', str(t.origin), str(upstream))
             git(upstream, 'reset', '--hard', t.newer)
             git(t.clone, 'remote', 'add', 'upstream', str(upstream))
             if case.endswith('push-ok'):
@@ -138,8 +156,18 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
         return found.stdout.strip() or '<no upstream>'
 
     def fault(command, *args, **kwargs):
+        command = [str(part) for part in command]
         assert Path(command[0]).name.lower() in {'git', 'git.exe'} or command[0] == sys.executable, command
-        assert Path(kwargs['cwd']).resolve() in {t.clone, t.origin}, command
+        # The custody runner may omit cwd (it defaults to the checkout root); the guard applies
+        # only to a call that names one.
+        if kwargs.get('cwd') is not None:
+            assert Path(kwargs['cwd']).resolve() in {t.clone, t.origin}, command
+        # The real runner: the ORIGINAL subprocess.run. The original custody.run calls
+        # subprocess.run on the non-Windows branch, and subprocess.run is patched here — so
+        # inside the custody seam this must go straight to the original, or the two bounce
+        # into each other forever. (custody's own `inherit_lock` keyword is consumed by the
+        # custody layer; it must never reach Popen.)
+        real = run
         # The upstream sync's tree move (`pull upstream main` on older updaters, a local merge of
         # the commit resolved from `refs/remotes/upstream/main` now, m2) vs the origin fast-forward.
         upstream_move = ('pull' in command or 'merge' in command) and (
@@ -148,13 +176,13 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
         if 'merge' in command and '--ff-only' in command and not upstream_move:
             if case == 'no-move':
                 return subprocess.CompletedProcess(command, 0, stdout='', stderr='')
-            result = run(command, *args, **kwargs)
+            result = real(command, *args, **kwargs)
             if case in {'wrong-branch', 'fork-upstream-wrong-branch'}:
                 run(['git', 'checkout', '-qb', 'wrong'], cwd=t.clone, check=True, capture_output=True)
             if case == 'fork-upstream-reverted':
                 run(['git', 'reset', '--hard', t.base], cwd=t.clone, check=True, capture_output=True)
             return result
-        result = run(command, *args, **kwargs)
+        result = real(command, *args, **kwargs)
         if upstream_move and case.startswith('fork-late'):
             if case.endswith('wrong-branch'):
                 run(['git', 'checkout', '-qb', 'wrong'], cwd=t.clone, check=True, capture_output=True)
@@ -165,6 +193,43 @@ def test_branch_update_uses_real_refs_and_completion_request(update_tree, monkey
         return result
 
     monkeypatch.setattr(subprocess, 'run', fault)
+    # The updater's git does NOT go through subprocess.run on Windows inside an update:
+    # hermes_cli/update_custody.run takes its popen path there (the child is created suspended and
+    # bound to the update's job before it runs), so a fault injected only into subprocess.run
+    # never reaches the merge — the merge really fast-forwards, HEAD really moves, and the
+    # refusal this fixture exists to check never happens. Linux has no such branch: there
+    # custody.run IS subprocess.run, which is why upstream never saw this.
+    #
+    # The wrapper below is the SAME shape upstream already uses in this file's transport
+    # fixture (the seam flag + custody_call): one call is intercepted once, and every other
+    # git call still runs through the product's own runner.
+    from hermes_cli import update_custody
+
+    real_custody_run, seam = update_custody.run, threading.local()
+
+    def fault_run(command, *args, **kwargs):
+        if getattr(seam, 'custody', False):  # already faulted at the custody seam
+            return run(command, *args, **kwargs)
+        return fault(command, *args, **kwargs)
+
+    def custody_call(command, *args, **kwargs):
+        seam.custody = True
+        try:
+            return real_custody_run(command, *args, **kwargs)
+        finally:
+            seam.custody = False
+
+    def fault_custody_run(command, *args, **kwargs):
+        # Every git call the updater makes arrives here on Windows (custody's popen path), so
+        # the fault has to see all of them — the fixture also records the PUSH return codes,
+        # and a push that never passes through the fault is never recorded.
+        # ``inherit_lock`` is the custody layer's own keyword: it is consumed there and must
+        # never reach Popen (it would raise "unexpected keyword argument").
+        kwargs = {k: v for k, v in kwargs.items() if k != 'inherit_lock'}
+        return fault(command, *args, **kwargs)
+
+    monkeypatch.setattr(update_custody, 'run', fault_custody_run)
+
     fails = case in {'missing', 'check-missing', 'no-move', 'wrong-branch',
                      'fork-upstream-wrong-branch', 'fork-upstream-reverted',
                      'fork-late-wrong-branch', 'fork-late-reverted'}
@@ -220,7 +285,7 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
         git(t.clone, 'fetch', '--no-tags', 'origin', t.wanted)
         git(t.clone, 'merge', '--ff-only', t.wanted)
         if server == 'ahead-release':
-            (t.clone / 'local.txt').write_text('local commit\n', encoding='utf-8')
+            (t.clone / 'local.txt').write_bytes(b'local commit\n')
             git(t.clone, 'add', 'local.txt')
             git(t.clone, '-c', 'commit.gpgsign=false', 'commit', '-qm', 'local')
     if server == 'explicit-branch':
@@ -242,6 +307,31 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
         return run(command, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, 'run', guarded_run)
+    # The updater's git reaches the fixture through hermes_cli/update_custody.run on Windows
+    # inside an update (its popen path, not subprocess.run), so the fixture has to intercept
+    # there too — otherwise the refused fetch really runs and the update proceeds.
+    from hermes_cli import update_custody
+
+    real_custody_run, seam = update_custody.run, threading.local()
+
+    def guarded_run_at_custody(command, *args, **kwargs):
+        # The custody runner may omit cwd (it defaults to the checkout root); the fixture's
+        # guard is about WHICH repository the command runs in, so name it explicitly.
+        kwargs.setdefault('cwd', t.clone)
+        kwargs = {k: v for k, v in kwargs.items() if k != 'inherit_lock'}
+        return guarded_run(command, *args, **kwargs)
+
+    def custody_call(command, *args, **kwargs):
+        seam.custody = True
+        try:
+            return real_custody_run(command, *args, **kwargs)
+        finally:
+            seam.custody = False
+
+    def guarded_custody_run(command, *args, **kwargs):
+        return guarded_run_at_custody(command, *args, **kwargs)
+
+    monkeypatch.setattr(update_custody, 'run', guarded_custody_run)
     if server == 'fetch-refused':
         monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update', lambda: {"resume_needed": True})
         with pytest.raises(SystemExit) as error:
@@ -278,7 +368,7 @@ def test_stable_git_uses_remote_identity_without_moving_local_tags(update_tree, 
 def test_stable_zip_consumes_the_same_commit_through_the_real_swap(update_tree, monkeypatch, tmp_path, transport):
     t = update_tree
     monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update',
-                        lambda: {"resume_needed": True})
+                        lambda **_: {"resume_needed": True})
     archive = tmp_path / 'source.zip'
     git(t.origin, 'archive', '--format=zip', '--prefix=hermes-agent-source/', f'--output={archive}', t.wanted)
     archive_bytes = archive.read_bytes()
@@ -361,7 +451,7 @@ def test_stable_zip_consumes_the_same_commit_through_the_real_swap(update_tree, 
     if transport in {'gitless', 'no-git'}:
         (t.clone / '.git').rename(tmp_path / 'git-state')
     if transport == 'dirty':
-        (t.clone / 'content.txt').write_text('local work\n', encoding='utf-8')
+        (t.clone / 'content.txt').write_bytes(b'local work\n')
     before = (t.clone / 'content.txt').read_bytes()
     monkeypatch.setattr(urllib.request, 'urlopen', local_open)
     monkeypatch.setattr(subprocess, 'run', guarded_run)
@@ -405,7 +495,7 @@ def test_update_syntax_failure_restores_pre_update_head(update_tree, monkeypatch
     monkeypatch.setattr(cli_main, '_sync_with_upstream_if_needed', _sync_with_upstream_if_needed)
     if sync_phase != 'origin':
         upstream = t.origin.parent / 'upstream'
-        git(t.origin.parent, 'clone', '-q', str(t.origin), str(upstream))
+        git(t.origin.parent, '-c', 'core.autocrlf=false', 'clone', '-q', str(t.origin), str(upstream))
         git(t.clone, 'remote', 'add', 'upstream', str(upstream))
         if sync_phase == 'early':
             git(t.origin, 'reset', '--hard', t.base)
@@ -414,7 +504,7 @@ def test_update_syntax_failure_restores_pre_update_head(update_tree, monkeypatch
         remote = t.origin
     bad = remote / 'hermes_cli' / 'config.py'
     bad.parent.mkdir()
-    bad.write_text('def broken(:\n', encoding='utf-8')
+    bad.write_bytes(b'def broken(:\n')
     git(remote, 'add', 'hermes_cli/config.py')
     git(remote, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
         '-c', 'commit.gpgsign=false', 'commit', '-qm', 'invalid syntax')
@@ -474,4 +564,3 @@ def test_update_syntax_failure_restores_pre_update_head(update_tree, monkeypatch
         assert local.read_bytes() == unstaged
         assert git(t.clone, 'show', ':.gitignore') == staged.decode().strip()
         assert (t.clone / 'notes.txt').read_bytes() == b'untracked local work\n'
-

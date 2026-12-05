@@ -44,6 +44,11 @@ router = APIRouter()
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
+# The dashboard nudge's own fallback when the caller wrote no ``?max`` and the
+# config has no ``kanban.max_spawn``. Named so the precedence chain (explicit
+# query > config > this) has one place to be read.
+DEFAULT_DISPATCH_MAX_SPAWN = 8
+
 
 # --- Connection / board helpers ---------------------------------------------
 
@@ -578,6 +583,28 @@ class _StatusRejected(Exception):
 _RUNNING_DIRECT_MSG = "Cannot set status to 'running' directly; use the dispatcher/claim path"
 
 
+def _handoff_to_review(conn, task_id: str, p) -> bool:
+    """Drag into ``review``: ``force=True`` only overrides a live worker claim.
+
+    Review independence is checked first (P2-f, upstream #158801/#159432): the
+    payload's ``assignee`` is the reviewer the operator picked, and dragging a
+    card without picking one leaves ``reviewer`` null -- both would park the card
+    on a profile that already holds it. ``self_review_conflict`` raises its
+    reason through ``_StatusRejected`` so the dashboard shows it as a 400 toast.
+    """
+    reviewer = p.assignee or None
+    conflict = kanban_db.self_review_conflict(conn, task_id, reviewer)
+    if conflict:
+        raise _StatusRejected(conflict)
+    result = kanban_db.request_review(
+        conn, task_id, summary=p.summary, metadata=p.metadata, reviewer=reviewer,
+        force=True, with_reason=True)
+    ok, reason = result if isinstance(result, tuple) else (result, None)
+    if not ok and reason:
+        raise _StatusRejected(reason)
+    return ok
+
+
 def _drag_to(conn, task_id: str, s: str) -> bool:
     """Drag-drop into ready/todo/triage: blocked/scheduled -> ready re-opens via ``unblock_task``;
     leaving ``review`` goes through ``reopen_review_task`` (stale-run recovery, parent re-gate,
@@ -598,8 +625,7 @@ _STATUS_HANDLERS: dict[str, Any] = {
         conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
     "blocked": lambda conn, tid, p: kanban_db.block_task(conn, tid, reason=getattr(p, "block_reason", None)),
     "scheduled": lambda conn, tid, p: kanban_db.schedule_task(conn, tid, reason=getattr(p, "block_reason", None)),
-    "review": lambda conn, tid, p: kanban_db.request_review(
-        conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
+    "review": _handoff_to_review,
     "ready": lambda conn, tid, p: _drag_to(conn, tid, "ready"),
     "todo": lambda conn, tid, p: _drag_to(conn, tid, "todo"),
     "triage": lambda conn, tid, p: _drag_to(conn, tid, "triage")}
@@ -907,8 +933,7 @@ def list_diagnostics(
                 "diagnostics": dl})
         sev_idx = {s: i for i, s in enumerate(kd.SEVERITY_ORDER)}
         out.sort(key=lambda row: (
-            -sev_idx.get(row["diagnostics"][0].get("severity"), -1) if row["diagnostics"] else 1,
-            -(row["diagnostics"][0].get("last_seen_at") or 0) if row["diagnostics"] else 0))
+            -sev_idx.get(row["diagnostics"][0].get("severity"), -1), -(row["diagnostics"][0].get("last_seen_at") or 0)))
         return {"diagnostics": out, "count": sum(len(d["diagnostics"]) for d in out)}
 
 
@@ -1270,10 +1295,72 @@ def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_
 
 
 @router.post("/dispatch")
-def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
-    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick."""
+def dispatch(dry_run: bool = Query(False), max_n: Optional[int] = Query(None, alias="max"), board: Optional[str] = Query(None)):
+    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick.
+
+    Carries ``kanban.max_in_progress`` and ``kanban.max_in_progress_per_profile``
+    from the shared dispatch-cap reader the CLI uses. Without them this endpoint
+    was the one dispatch path that ran uncapped: ``max`` alone (default 8) would
+    let a single click start 8 workers on a 6-worker host, ignoring the per-seat
+    cap.
+
+    ``max`` is three-state on purpose: ``None`` means the caller wrote nothing,
+    which is different from an explicit ``?max=8``. The precedence is the CLI's
+    shape — an EXPLICIT argument wins over the config, then the config, then the
+    built-in default of 8:
+
+    * ``?max=2`` with a configured ``max_spawn: 3``  -> 2 (explicit wins)
+    * no ``?max`` with a configured ``max_spawn: 0``  -> 0 (the documented PAUSE)
+    * no ``?max`` with nothing configured              -> 8
+
+    ``kanban.max_spawn`` is the one cap whose zero is meaningful: an integer 0 is
+    the documented PAUSE ("start no workers"), not "unset", so the shared reader
+    keeps it. Every other junk value resolves to "unset" exactly as on the
+    gateway. This endpoint used to take the cap from the query alone, so a
+    configured pause — and any configured cap — was ignored here while the
+    gateway tick honoured it.
+
+    The caps are read through the TRUSTED reader (``kbd.trusted_dispatch_caps``):
+    an unreadable, half-written or otherwise untrustworthy config makes this
+    endpoint REFUSE with 503 instead of resolving the caps as "unset". "Unset"
+    is not a safe answer on a dispatch path — an unset per-profile cap means
+    uncapped, and an unset host cap falls back to the memory-derived default
+    (itself ``None`` where MemTotal is unreadable, e.g. this Windows host) — so
+    a broken config would silently mean "dispatch without any limit". The
+    refusal happens BEFORE the board connection is opened and BEFORE
+    ``dispatch_once`` runs, so a nudge on an untrustworthy config dispatches
+    nothing at all.
+
+    The gateway tick reads the same caps with the same VALUE rule, but its
+    TRUST rule differs: on an untrusted read it keeps its last-good caps and
+    keeps ticking, while this endpoint refuses. The one-shot CLI
+    (``hermes kanban dispatch``) resolves an untrusted read as "unset" instead
+    — that reading is pinned by the P2-d parity test (upstream #120651, card
+    ``t_c5f03772``).
+    """
+    try:
+        max_in_progress, max_in_progress_per_profile = kbd.trusted_dispatch_caps()
+    except kbd.UntrustedDispatchCaps as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"kanban dispatch caps could not be read: {exc}",
+        )
+    # Explicit query argument wins (the CLI's shape), then the configured cap,
+    # then this endpoint's own default. ``configured_max_spawn`` returns None for
+    # an unset/invalid value and keeps an integer 0, which is the pause.
+    configured_max_spawn = kbd.configured_max_spawn()
+    if max_n is not None:
+        effective_max_spawn = max_n
+    elif configured_max_spawn is not None:
+        effective_max_spawn = configured_max_spawn
+    else:
+        effective_max_spawn = DEFAULT_DISPATCH_MAX_SPAWN
     with _board_conn(board) as (board, conn):
-        result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board)
+        result = kbd.dispatch_once(
+            conn, dry_run=dry_run, max_spawn=effective_max_spawn, board=board,
+            max_in_progress=max_in_progress,
+            max_in_progress_per_profile=max_in_progress_per_profile,
+        )
         try:
             return asdict(result)  # DispatchResult is a dataclass
         except TypeError:

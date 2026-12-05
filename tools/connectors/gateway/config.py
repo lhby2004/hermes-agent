@@ -6,6 +6,7 @@ Availability fails closed; the gateway remains authoritative for entitlement and
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -25,11 +26,27 @@ MAX_CALLS_PER_DISPATCH = 10
 
 _FALSE_STRINGS = frozenset({"false", "0", "no", "off", ""})
 
+# A tool-search connector leg must never own the tool call's whole budget. The HTTP search itself
+# is bounded (30 s), but the availability + identity calls in front of it are not: on 2026-11-29 a
+# single failing connector leg held one ``tool_search`` call for the full 420 s sequential-tool
+# deadline, and the timeout that ended it also killed the worker's persistence.
+DEFAULT_SEARCH_DEADLINE_SECONDS = 8.0
+# Once the leg has failed, stop asking for a while: the same account fails the same way, and one
+# more attempt per search is how the 420 s happened. Two minutes self-heals after a sign-in.
+DEFAULT_SEARCH_COOLDOWN_SECONDS = 120.0
+
 
 @dataclass(frozen=True)
 class ConnectorConfig:
 
     enabled: bool = True
+    search_deadline_seconds: float = DEFAULT_SEARCH_DEADLINE_SECONDS
+    failure_cooldown_seconds: float = DEFAULT_SEARCH_COOLDOWN_SECONDS
+    # Operator switch: ``tools.connectors.hosted_search: false`` keeps the connector tools (execute/
+    # describe/connect) but stops ``tool_search`` from asking the hosted gateway at all. The gate here is
+    # that hosted accounts live in the portal, so no local evidence can prove there are none — this is
+    # how an operator who knows there are none removes the noise, instead of a guess in code.
+    hosted_search: bool = True
 
     @classmethod
     def from_raw(cls, raw: Any) -> ConnectorConfig:
@@ -37,8 +54,26 @@ class ConnectorConfig:
         if isinstance(raw, bool):
             return cls(enabled=raw)
         if isinstance(raw, dict):
-            return cls(enabled=_coerce_bool(raw.get("enabled"), True))
+            return cls(
+                enabled=_coerce_bool(raw.get("enabled"), True),
+                search_deadline_seconds=_coerce_seconds(
+                    raw.get("search_deadline_seconds"), DEFAULT_SEARCH_DEADLINE_SECONDS),
+                failure_cooldown_seconds=_coerce_seconds(
+                    raw.get("failure_cooldown_seconds"), DEFAULT_SEARCH_COOLDOWN_SECONDS),
+                hosted_search=_coerce_bool(raw.get("hosted_search"), True),
+            )
         return cls()
+
+
+def _coerce_seconds(value: Any, fallback: float) -> float:
+    """A positive float; ``0``/negative disables the bound, anything unparseable means default."""
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return parsed if parsed >= 0 else fallback
 
 
 def _coerce_bool(value: Any, fallback: bool) -> bool:
@@ -61,10 +96,31 @@ def load_config() -> ConnectorConfig:
         tools_cfg = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
         if not isinstance(tools_cfg, dict):
             tools_cfg = {}
-        return ConnectorConfig.from_raw(tools_cfg.get("connectors"))
+        return _apply_env_overrides(ConnectorConfig.from_raw(tools_cfg.get("connectors")))
     except Exception as e:
         logger.debug("Failed to load connector config: %s", e)
-        return ConnectorConfig.from_raw(None)
+        return _apply_env_overrides(ConnectorConfig.from_raw(None))
+
+
+def _apply_env_overrides(config: ConnectorConfig) -> ConnectorConfig:
+    """``HERMES_CONNECTOR_SEARCH_DEADLINE_SECONDS`` / ``HERMES_CONNECTOR_SEARCH_COOLDOWN_SECONDS`` /
+    ``HERMES_CONNECTOR_HOSTED_SEARCH``: an operator escape hatch for a gateway that behaves worse
+    than the defaults assume."""
+    deadline = os.environ.get("HERMES_CONNECTOR_SEARCH_DEADLINE_SECONDS")
+    cooldown = os.environ.get("HERMES_CONNECTOR_SEARCH_COOLDOWN_SECONDS")
+    hosted = os.environ.get("HERMES_CONNECTOR_HOSTED_SEARCH")
+    if deadline is None and cooldown is None and hosted is None:
+        return config
+    from dataclasses import replace
+
+    return replace(
+        config,
+        search_deadline_seconds=_coerce_seconds(deadline, config.search_deadline_seconds)
+        if deadline is not None else config.search_deadline_seconds,
+        failure_cooldown_seconds=_coerce_seconds(cooldown, config.failure_cooldown_seconds)
+        if cooldown is not None else config.failure_cooldown_seconds,
+        hosted_search=_coerce_bool(hosted, config.hosted_search) if hosted is not None else config.hosted_search,
+    )
 
 
 def managed_tools_rolled_out() -> bool:

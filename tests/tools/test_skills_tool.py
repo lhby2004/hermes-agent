@@ -953,7 +953,10 @@ class TestSkillViewCollisionDetection:
 
         result = json.loads(raw)
         assert result["success"] is True
-        assert result["path"] == os.path.join("creative", "sketch", "SKILL.md")
+        # skill_view reports a cross-platform (POSIX) path: the same field is produced by
+        # _owned_relative() with .as_posix(), and a Windows separator here would contradict
+        # the catalog load path the model is told to build on.
+        assert result["path"] == "creative/sketch/SKILL.md"
         assert "REAL SKETCH SKILL" in result["content"]
 
 

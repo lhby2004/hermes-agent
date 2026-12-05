@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 import urllib.parse
@@ -20,6 +21,22 @@ logger = logging.getLogger(__name__)
 
 _HF = "https://huggingface.co"
 _TIMEOUT_S = 15
+
+
+def _hf_base() -> str:
+    """The Hugging Face host this install's own code talks to.
+
+    ``HERMES_HF_ENDPOINT`` overrides it. ``HF_ENDPOINT`` is deliberately NOT read
+    here: that variable belongs to ``huggingface_hub`` (``ENDPOINT = os.getenv(...)``),
+    so it governs that library's callers and nothing else — reading it here would
+    make "the mirror is configured" look like "this path uses the mirror" when the
+    two are independent. The host is resolved per call so a value that arrives
+    after import still applies.
+    """
+    override = os.environ.get("HERMES_HF_ENDPOINT", "").strip()
+    return override.rstrip("/") if override else _HF
+
+
 # Rough-fit fill-in for pre-download pricing: a mid-size model's 64K-floor KV plus runtime
 # overhead. Deliberately round — the verdict bands are coarse, not window grants.
 _ROUGH_KV_AND_OVERHEAD = 4 << 30
@@ -72,7 +89,7 @@ def search_models(query: str, limit: int = 20) -> list[HFModelHit]:
     """Full-text search over HF models that ship GGUF files, most downloaded first (the closest
     public signal to 'trending')."""
     q = urllib.parse.quote(query.strip())
-    url = (f"{_HF}/api/models?search={q}&filter=gguf&sort=downloads"
+    url = (f"{_hf_base()}/api/models?search={q}&filter=gguf&sort=downloads"
            f"&direction=-1&limit={max(1, min(int(limit), 50))}")
     return [HFModelHit(repo=str(m.get("id", "")),
                        downloads=int(m.get("downloads") or 0),
@@ -90,7 +107,7 @@ def _quant_label(filename: str) -> str:
 def repo_files(repo: str) -> list[HFFileGroup]:
     """The servable GGUFs in a repo, grouped: split parts collapse into one entry (first part is
     what llama.cpp loads); mmproj/draft/MTP-head companions are excluded. Largest quant first."""
-    url = f"{_HF}/api/models/{urllib.parse.quote(repo)}/tree/main?recursive=true"
+    url = f"{_hf_base()}/api/models/{urllib.parse.quote(repo)}/tree/main?recursive=true"
     files = _get_json(url)
 
     singles: list[tuple[str, int]] = []

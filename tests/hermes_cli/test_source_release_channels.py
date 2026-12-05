@@ -4,6 +4,7 @@ import json
 from threading import Thread
 from types import SimpleNamespace
 import subprocess
+import sys
 import urllib.request
 from urllib.parse import urlsplit
 
@@ -151,7 +152,7 @@ def test_source_check_and_apply_land_on_selected_release(releases, monkeypatch, 
     monkeypatch.setattr(update_cmd, "_resolve_update_options", lambda *_: opts)
     monkeypatch.setattr(update_cmd, "_begin_update_receipt_and_plan", lambda *_: None)
     monkeypatch.setattr(main, "_run_pre_update_backup", lambda *_: None)
-    monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda: None)
+    monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda **_: None)
     monkeypatch.setattr(update_cmd, "_prepare_git_command", lambda **_: (False, ["git"], False))
     applied = []
     monkeypatch.setattr(update_cmd, "_complete_source_update", lambda request: applied.append(request))
@@ -256,7 +257,13 @@ def test_missing_pointers_fall_back_only_to_published_releases(releases, channel
 def _track_official_origin(releases):
     official = "https://github.com/NousResearch/hermes-agent.git"
     git(releases.root, "remote", "set-url", "origin", official)
-    git(releases.root, "config", f"url.{releases.origin.as_uri()}.insteadOf", official)
+    # The rewrite target must be a path git accepts on THIS platform. A ``file://`` URI works
+    # on POSIX, but on Windows git parses ``file:///H:/tmp/x`` as the path ``/H:/tmp/x`` — the
+    # leading slash is part of the path there, so the repository is not found:
+    # "fatal: '/H:/tmp/.../origin' does not appear to be a git repository". A drive-letter path
+    # (``H:/tmp/...``) is what git expects on Windows, so use the plain path there.
+    target = releases.origin.as_posix() if sys.platform == "win32" else releases.origin.as_uri()
+    git(releases.root, "config", f"url.{target}.insteadOf", official)
 
 
 def test_stable_is_the_latest_published_github_release_without_r2(releases):
@@ -290,7 +297,7 @@ def test_default_stable_only_moves_forward_until_the_channel_is_chosen(releases,
     monkeypatch.setattr(update_cmd, "_resolve_update_options", lambda *_: opts)
     monkeypatch.setattr(update_cmd, "_begin_update_receipt_and_plan", lambda *_: None)
     monkeypatch.setattr(main, "_run_pre_update_backup", lambda *_: None)
-    monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda: None)
+    monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda **_: None)
     monkeypatch.setattr(update_cmd, "_prepare_git_command", lambda **_: (False, ["git"], False))
     monkeypatch.setattr(update_cmd, "_complete_source_update", lambda request: None)
     # The Desktop passes the channel its check reported; naming the default is not a choice.

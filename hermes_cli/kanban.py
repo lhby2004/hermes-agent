@@ -61,7 +61,7 @@ def _run_state_kwargs(args: argparse.Namespace, cmd: str) -> tuple[Optional[dict
     sn = getattr(args, "state_name", None)
     if (st is None) != (sn is None):
         return None, _err(f"kanban {cmd}: pass both --state-type and --state-name, or omit both", 2)
-    return ({} if st is None else {"state_type": str(st), "state_name": str(sn)}), 0
+    return ({} if st is None else {"state_type": st, "state_name": sn}), 0
 
 
 def _parse_workspace_flag(value: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -679,6 +679,14 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
 
     # What this home believes it may claim on a shared board (#113620).
     allowlist = kbd.dispatch_profile_allowlist_summary()
+    # Live per-provider budget usage (#123654), mirroring the allowlist line.
+    try:
+        _kanban_cfg = (load_config().get("kanban", {}) or {})
+        _budgets = kbd.normalize_provider_budgets(_kanban_cfg.get("provider_concurrency"))
+    except Exception:
+        _budgets = None
+    with kbc.connect_closing() as _conn:
+        provider_summary = kbd.provider_budget_summary(_conn, _budgets)
 
     if getattr(args, "json", False):
         # Per-task rows unchanged; the home-scope allowlist rides as a trailing row
@@ -689,6 +697,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
         return 0
 
     print(f"kanban.dispatch_profiles: {allowlist}")
+    print(f"kanban.provider_concurrency: {provider_summary}")
     if not diags_by_task:
         print("No active diagnostics on this board.")
         return 0
@@ -1045,6 +1054,11 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
             "Provide acceptance evidence matching the task.")
         if gate_err:
             return _err(gate_err)
+        # Review independence (P2-f, upstream #158801/#159432). Independent of
+        # --force: force skips the run-ownership fence, never this check.
+        conflict = kb.self_review_conflict(conn, tid, _stripped_or_none(getattr(args, "reviewer", None)))
+        if conflict:
+            return _err(f"cannot request review for {tid}: {conflict}")
         ok, reason = kb.request_review(
             conn, tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
             expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)), with_reason=True)

@@ -348,7 +348,7 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False):
             if row is None or row[0] != 'running' or row[1] != run_id:
                 return
             kb._append_event(conn, context['task_id'], 'worker_lost',
-                             {'reason': str(reason)[:200], 'claim_lock': context['claim_lock'],
+                             {'reason': str(reason)[:600], 'claim_lock': context['claim_lock'],
                               'run_id': run_id, 'pid': pid, 'bound': bool(bound)},
                              run_id=run_id)
     except Exception:

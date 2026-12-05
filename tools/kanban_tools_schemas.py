@@ -336,7 +336,11 @@ KANBAN_ATTACH_SCHEMA = _schema(
         "be able to download — generated reports, images, exports. The "
         "file is stored as a real attachment (not a comment link) under "
         "the task's attachments dir, capped at 25 MB. Prefer "
-        "kanban_attach_url when you only have a URL."
+        "kanban_attach_url when you only have a URL. Prefer the `artifacts` "
+        "field of kanban_complete when the file already exists on disk: "
+        "encoding it yourself is error-prone, and a rejected blob must not be "
+        "worked around by printing it through a terminal command (that puts "
+        "the whole payload into the transcript)."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),

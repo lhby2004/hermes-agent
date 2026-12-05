@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import asdict, replace
 from functools import partial
 import json
+import logging
 import os
 import queue
 import threading
@@ -14,9 +15,12 @@ import subprocess
 import sys
 import time
 
+from agent.frame_contract import APPROVAL, CLARIFY, frame_problem
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
 # is wedged (loader/stdio stall), not slow.
@@ -73,13 +77,9 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     # This turn's facts ride the per-turn hydrated request (the bootstrap field set is closed):
     # the admission's one-shot flags, the route's YOLO as of now (never the frozen launch flag) and
     # the committed surface (HUD / live voice / voice turn) when admission recorded one.
-    # A Kanban card's turn is the dispatcher's: finite (a card admitted before cards were finite keeps
-    # its committed payload) and never a person's; a `chat -q` a Hermes turn ran says so itself.
-    card = policy.kanban_json is not None
     request = dict(json.loads(policy.request_json), turn_v1={
-        'finite': row['payload'].get('finite', False) or card, 'unattended': row['payload'].get('unattended') is True,
+        'finite': row['payload'].get('finite', False), 'unattended': row['payload'].get('unattended') is True,
         'yolo': _session_yolo(authority, live.route, policy),
-        **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
         **({'display_v1': row['payload']['display_v1']} if row['payload'].get('display_v1') else {})})
     from gateway.session_worker_construct import construct_inputs
@@ -142,9 +142,8 @@ def worker_turn_scope(frame):
         yield
         return
     flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1')} if isinstance(turn, dict) else None
-    if (flags is None or not {'finite', 'unattended', 'yolo'} <= set(flags) <= {'finite', 'unattended', 'yolo', 'hermes_launched'}
-            or any(type(v) is not bool for v in flags.values()) or (turn['unattended'] and not turn['finite'])
-            or flags.get('hermes_launched') is False):
+    if (flags is None or set(flags) != {'finite', 'unattended', 'yolo'}
+            or any(type(v) is not bool for v in flags.values()) or (turn['unattended'] and not turn['finite'])):
         raise ValueError('invalid_managed_worker_bootstrap')
     try:
         surface = restore_surface(turn['surface_v1']) if 'surface_v1' in turn else None
@@ -154,8 +153,7 @@ def worker_turn_scope(frame):
     if turn['yolo']:
         from approval.gate import enable_session_yolo
         enable_session_yolo(frame['route'])
-    with finite_turn_scope(turn['finite'], turn['unattended'], turn.get('hermes_launched') is True), \
-            surface_turn_scope(surface), \
+    with finite_turn_scope(turn['finite'], turn['unattended']), surface_turn_scope(surface), \
             display_turn_scope(frame['scope']['execution_id'], display):
         yield
 
@@ -395,26 +393,22 @@ def _prompt_frame(authority, ref, row, worker, frame):
             live.event_stream.publish(ref.session_id, {'prompt_id': prompt_id,
                 'execution_generation': row['generation']}, event_type=saved[1]['kind'] + '.settled')
         return True
-    if kind not in {'approval', 'clarify'}:
+    if kind not in {APPROVAL, CLARIFY}:
         return False
     if len(controls.remote_responders) >= 16:
         raise AuthorityRefusal('worker_control_backpressure')
-    if kind == 'approval':
-        fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
-        data = frame.get('data')
-        if set(frame) != {'type', 'data'} or not isinstance(data, dict) or set(data) - fields:
-            raise AuthorityRefusal('invalid_worker_frame')
+    problem = frame_problem(kind, frame)
+    if problem:
+        raise AuthorityRefusal('invalid_worker_frame', field=kind, detail=problem)
+    if kind == APPROVAL:
+        data = frame['data']
         prompt_id = data.get('request_id')
     else:
-        if (set(frame) != {'type', 'prompt_id', 'question', 'choices', 'multi_select'}
-                or not isinstance(frame['question'], str) or not isinstance(frame['choices'], list)
-                or any(not isinstance(c, str) for c in frame['choices']) or type(frame['multi_select']) is not bool):
-            raise AuthorityRefusal('invalid_worker_frame')
         prompt_id = frame['prompt_id']
     if not isinstance(prompt_id, str) or not prompt_id or prompt_id in controls.pending:
-        raise AuthorityRefusal('invalid_worker_frame')
+        raise AuthorityRefusal('invalid_worker_frame', field='prompt_id', detail='missing, empty or already pending')
     controls.remote_responders[prompt_id] = worker.respond
-    if kind == 'approval':
+    if kind == APPROVAL:
         authority.register_approval(ref.session_id, row['generation'], live.route, data)
     else:
         entry = SimpleNamespace(clarify_id=prompt_id, question=frame['question'], choices=frame['choices'],
@@ -582,6 +576,15 @@ def _record_lost_attempt(authority, policy, exc, reason, scope):
         return None
     from gateway.session_kanban import record_worker_loss
     from gateway.session_runtime_workers import track_mutation
+    # The worker's own last tool call, its duration and any receipt timeout: a hard kill leaves no
+    # traceback, so the sidecar the worker writes is the only witness left for the board.
+    try:
+        from agent.tool_call_diagnostics import describe_failure
+        detail = describe_failure((scope or {}).get('session_id'))
+        if detail:
+            reason = f'{reason} | {detail}'
+    except Exception:
+        pass
     return track_mutation(authority, asyncio.to_thread(partial(record_worker_loss, policy, reason,
                                                                pid=(scope or {}).get('pid'), bound=scope is not None)))
 
@@ -692,6 +695,46 @@ async def _finalize_managed_refusal(authority, session_id, accepted):
             session_id, None, accepted.get('refused_turn_boundary_row_id'))
 
 
+FAILURE_DETAIL_FIELDS = ('phase', 'exc_type', 'exc_msg', 'traceback')
+
+
+def _worker_failure_detail(frame):
+    """The fields that make a worker's error frame its own account of *where* it broke."""
+    return {key: frame[key] for key in FAILURE_DETAIL_FIELDS if isinstance(frame.get(key), str)}
+
+
+def _log_worker_failure(frame):
+    """Log a worker's own failure frame into the profile's ``agent.log``; True if it carried detail.
+
+    The worker cannot write a profile log itself and its stderr drain is DEVNULL whenever the
+    profile home is not absolute, so this frame is the only witness of *where* it broke: the card
+    keeps 500 chars of the one-line reason, the log keeps the whole traceback tail.
+    """
+    detail = _worker_failure_detail(frame)
+    if not detail:
+        return False
+    from agent.redact import redact_sensitive_text
+    logger.warning('Managed worker failed in %s: %s: %s\n%s', detail.get('phase'), detail.get('exc_type'),
+                   redact_sensitive_text(detail.get('exc_msg', '')),
+                   redact_sensitive_text(detail.get('traceback', '')))
+    return True
+
+
+def _error_frame_settles_turn(frame, *, started):
+    """Whether a worker's error frame is the first half of that worker's OWN failed-turn report.
+
+    ``started`` is the owner's record of the worker's ``ready`` frame. Only a worker that already
+    said 'ready' got as far as building its agent: its detail frame is followed by the failed
+    result frame that settles the attempt terminal, so the owner keeps reading. Before 'ready' the
+    worker died constructing the agent (a config or bootstrap problem) and no turn ran at all —
+    upstream ``4bbbb90f`` classes every such death as a loss, so the admission must stay
+    ``unknown`` and the detail frame is evidence for the log only. A bare error frame (no detail)
+    is a worker that died unable to report; that was a loss before the frame carried a phase, and
+    stays one either way.
+    """
+    return bool(started) and bool(_worker_failure_detail(frame))
+
+
 async def execute_managed(authority, ref, row, policy):
     from gateway.run_turn_progress import publish_worker_tool_event
     # This route never passes the inbound prepare step, so the worker would read ``@`` tokens as typed.
@@ -718,6 +761,7 @@ async def execute_managed(authority, ref, row, policy):
     authority.adopt_agent(ref.session_id, row['generation'], worker)
     accepted = usage = None
     scope = None
+    started = False  # the worker reached its agent and said 'ready': its failures are turns, not losses
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
         # identity (alive, same birth, descends from the handle) before reserving for it.
@@ -744,10 +788,19 @@ async def execute_managed(authority, ref, row, policy):
             with authority.sessions[ref.session_id].event_stream.lock:
                 if _prompt_frame(authority, ref, row, worker, frame):
                     continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
+            if frame.get('type') == 'error':
+                # The worker's own failure frame. Extra fields (phase/exc_type/exc_msg/traceback)
+                # are its account of what broke: logged before anything settles, because this is
+                # the only place they can reach a profile log.
+                _log_worker_failure(frame)
+                if _error_frame_settles_turn(frame, started=started):
+                    # 'ready' came first, so a turn ran: the failed result frame that follows
+                    # settles this attempt terminal.
+                    continue
                 raise AuthorityRefusal('managed_worker_failed')
             kind = frame.get('type')
             if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
+                started = True
                 continue
             if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
                 authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
@@ -759,6 +812,18 @@ async def execute_managed(authority, ref, row, policy):
                     accepted, usage = accept_result(frame['result'])
                 except ValueError as exc:
                     raise AuthorityRefusal('invalid_worker_result') from exc
+                if accepted.get('failed'):
+                    if not started:
+                        # A failed result without a preceding 'ready' is a construction failure the
+                        # worker still managed to report: no turn ran, so upstream's loss reading
+                        # stands and this admission must settle 'unknown', not a failed turn.
+                        logger.warning('Managed worker failed before ready (api_calls=%s): %s',
+                                       accepted.get('api_calls'), accepted.get('error'))
+                        raise AuthorityRefusal('managed_worker_failed')
+                    # Same reason the card got from the worker, now in the profile's agent.log: the
+                    # step that broke survives even when nobody reads the board.
+                    logger.warning('Managed worker turn failed after ready (api_calls=%s): %s',
+                                   accepted.get('api_calls'), accepted.get('error'))
                 authority.sessions[ref.session_id].controls.snapshot(ref.session_id, None)
                 await asyncio.to_thread(worker.send, {'type': 'finish'})
                 continue
@@ -776,10 +841,13 @@ async def execute_managed(authority, ref, row, policy):
                 return accepted['final_response']
             raise AuthorityRefusal('invalid_worker_frame')
     except (Exception, asyncio.CancelledError) as exc:
-        import logging
         from storage_user_copy import error_type_name
         reason = exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)
-        logging.getLogger(__name__).warning('Managed worker lost: %s', reason)
+        if reason == 'managed_worker_failed':
+            # The board keeps this string: it is how 'it never got to run a turn' stays apart from
+            # 'it ran one and failed' (the latter settles above, as a failed turn, not a loss).
+            reason = 'managed_worker_failed_after_ready' if started else 'managed_worker_failed_before_ready'
+        logger.warning('Managed worker lost: %s', reason)
         if scope is None:
             if isinstance(exc, asyncio.CancelledError) or (
                     isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_stopped'):

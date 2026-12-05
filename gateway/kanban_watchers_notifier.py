@@ -579,7 +579,21 @@ class _KanbanNotification:
     # -- formatting --
 
     def format_event(self, ev: Any) -> Optional[str]:
-        """Render one event; accumulates wake handoff/review detail. None → silent kind."""
+        """Render one event; accumulates wake handoff/review detail. None → silent kind.
+
+        Upstream #148861: a crash/abandon/timeout event whose task has since reached a terminal
+        status (`done`/`archived`) is a stale notice — the work it reports on either finished or
+        was closed after the event was written. Delivering it makes the operator read "crashed,
+        dispatcher will retry" about a card that is already accepted, and (with notify+wake) it
+        buys a whole agent turn for it. Skip such events; every other kind renders as before.
+        """
+        if diagnostic_event(ev) and self._task_terminal():
+            logger.debug(
+                "kanban notifier: suppressing stale %s event %s for %s — task is %s",
+                ev.kind, getattr(ev, "id", "?"), self.task_id,
+                getattr(self.task, "status", "?"),
+            )
+            return None
         formatter = _EVENT_FORMATTERS.get(ev.kind)
         if formatter is None:
             return None
@@ -590,10 +604,20 @@ class _KanbanNotification:
             self.wake_review_detail = review_detail
         return msg
 
+    def _task_terminal(self) -> bool:
+        """True when the task this event belongs to is already finished or closed."""
+        return getattr(self.task, "status", None) in ("done", "archived")
+
     def build_wake_text(self) -> None:
         """Set ``wake_kinds`` / ``session_key`` / ``synth`` for the wake paths."""
         task, sub = self.task, self.sub
-        self.wake_kinds = {ev.kind for ev in self.d["events"] if ev.kind in _WAKE_KINDS} if self.wake_agent else set()
+        # Upstream #148861: a stale crash/abandon/timeout event must not buy a whole agent turn
+        # either — the wake path is the expensive delivery. Filter the same events format_event
+        # suppresses, so the terminal-status rule holds for both channels.
+        stale_terminal = self._task_terminal()
+        self.wake_kinds = {ev.kind for ev in self.d["events"]
+                           if ev.kind in _WAKE_KINDS
+                           and not (stale_terminal and diagnostic_event(ev))} if self.wake_agent else set()
         self.wake_diagnostic = all(diagnostic_event(ev) for ev in self.d["events"] if ev.kind in self.wake_kinds)
         if not self.wake_kinds:
             return

@@ -210,9 +210,11 @@ def test_domain_and_cli_review_handoffs_redact_before_persistence(
         assert secret not in str(run.summary)
         assert secret not in json.dumps(event.payload)
 
-        cli_id = kb.create_task(conn, title="CLI redaction", assignee="builder")
+        with kbc.connect() as conn:
+            cli_id = kb.create_task(conn, title="CLI redaction", assignee="builder")
+            assert kb.claim_task(conn, cli_id, claimer="builder:redact") is not None
     cli_output = kc.run_slash(
-        f'request-review {cli_id} --summary "cli {secret}" '
+        f'request-review {cli_id} --summary "cli {secret}" --reviewer default '
         f"--metadata '{{\"token\":\"{secret}\"}}'"
     )
     assert "Requested review" in cli_output

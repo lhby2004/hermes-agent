@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from hermes_cli.kanban_quiet import _QUIET_PROBE_TTL_SECONDS, has_running_worker
+
 _MARKERS_DIR = "plugin-update-checks"
 _DEFAULT_INTERVAL_HOURS = 24
 
@@ -153,6 +155,32 @@ def check_due(now: Optional[float] = None, interval_hours: Optional[float] = Non
 #: double-write receipts. A plain non-blocking lock — not a manager.
 _tick_lock = threading.Lock()
 
+#: An opt-in auto-apply runs ``hermes plugins update`` → ``pm sync``, whose
+#: ``venv_rebuild`` step replaces ``hermes-agent/venv``. A kanban worker
+#: executing out of that venv dies mid-run, so the apply half of the tick
+#: waits for a quiet board instead. The check half still runs and records
+#: what it found: only the apply is deferred, to the next cadence tick.
+#:
+#: The probe itself lives in ``hermes_cli.kanban_quiet``: ``venv_sync.prepare_launch``
+#: rebuilds that same venv on every launch, and two copies of "a worker is
+#: running" would come to disagree. Its TTL and fail-open reading are the
+#: shared ones, re-exported here so existing callers keep their names.
+_DEFER_WARNING = (
+    "auto-apply deferred: a kanban worker is running "
+    "(its venv rebuild would interrupt the worker)"
+)
+
+
+def any_worker_running(now: Optional[float] = None, db_path=None) -> bool:
+    """True when the kanban board holds a live ``running`` claim.
+
+    One shared probe (:func:`hermes_cli.kanban_quiet.has_running_worker`):
+    cheap, cached for ``_QUIET_PROBE_TTL_SECONDS``, and fail-open — no board
+    file, a locked DB or an import error reads as "quiet", so a broken probe
+    can never wedge plugin updates forever.
+    """
+    return has_running_worker(now=now, db_path=db_path)
+
 
 def run_scheduled_check(
     *,
@@ -162,6 +190,7 @@ def run_scheduled_check(
     log=None,
     config_get: Callable | None = None,
     now: Optional[float] = None,
+    workers_running_fn: Optional[Callable[[], bool]] = None,
 ) -> Optional[list]:
     """One cadence tick: gate → check → receipt → (opt-in) apply.
 
@@ -185,6 +214,7 @@ def run_scheduled_check(
             apply_updates_fn=apply_updates_fn,
             log=log,
             config_get=config_get,
+            workers_running_fn=workers_running_fn,
         )
     finally:
         _tick_lock.release()
@@ -224,6 +254,7 @@ def _run_check_locked(
     apply_updates_fn: Optional[Callable[[str], None]],
     log,
     config_get: Callable | None = None,
+    workers_running_fn: Optional[Callable[[], bool]] = None,
 ) -> list:
     check_ok = True
     warning = ""
@@ -240,12 +271,28 @@ def _run_check_locked(
     if check_ok:
         record_check_results(results, checked_installs)
 
+    # Quiet period for the apply half only: a plugin update rebuilds the venv and
+    # would kill a kanban worker that is running out of it right now. The probe is
+    # fail-open (an unreadable board reads as quiet), so this can only ever delay
+    # an apply, never block one forever.
+    defer_apply = False
+    updates = [r for r in results if getattr(r, "update_available", None) is True]
+    if updates and apply_updates_fn and auto_apply_enabled(config_get):
+        probe = workers_running_fn or any_worker_running
+        try:
+            defer_apply = bool(probe())
+        except Exception:
+            log.debug("kanban quiet-period probe failed; applying", exc_info=True)
+            defer_apply = False
+
     try:
         from pm import receipt
         token = receipt.begin("plugin-check")
         receipt.record_plugin_checks(results)
         if warning:
             receipt.record_warning(warning)
+        if defer_apply:
+            receipt.record_warning(_DEFER_WARNING)
         updates = [r for r in results if getattr(r, "update_available", None) is True]
         receipt.finalize("failed" if not check_ok else "updates-available" if updates else "ok",
                          exit_code=0 if check_ok else 1, token=token)
@@ -274,7 +321,13 @@ def _run_check_locked(
     # reviewed sha, tracked git pulls), scan-gated by the update path itself, which also refuses a
     # widened catalog pin or a too-new requires_hermes without a terminal. Pinned/manual/drift/pip
     # are never auto-applied (their update_available is False/None or their class excludes it).
-    if apply_updates_fn and updates and auto_apply_enabled(config_get):
+    if defer_apply:
+        log.info(
+            "plugin updates deferred to the next check (%s): %s",
+            _DEFER_WARNING,
+            ", ".join(r.name for r in updates),
+        )
+    elif apply_updates_fn and updates and auto_apply_enabled(config_get):
         _auto_apply(updates, checked_installs, apply_updates_fn, log)
 
     # stamp the marker AFTER a completed run (even a failed one — a

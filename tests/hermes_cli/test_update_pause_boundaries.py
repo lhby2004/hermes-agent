@@ -24,15 +24,16 @@ def _wait(path, process):
 
 
 @pytest.fixture
-def cell(tmp_path):
+def cell(tmp_path, real_python, real_python_env):
     # An unchanged copy owns its private checkout lock/root; never the live install's.
     root = tmp_path / "checkout"
     (root / "hermes_cli").mkdir(parents=True)
     shutil.copyfile(REPO / "hermes_cli/update_pause_record.py", root / "hermes_cli/update_pause_record.py")
     home = tmp_path / "home"
     (home / ".hermes").mkdir(parents=True)
-    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home),
-           "HERMES_HOME": str(home / ".hermes"), "PYTHONPATH": str(REPO),
+    env = {**real_python_env, "HOME": str(home), "USERPROFILE": str(home),
+           "HERMES_HOME": str(home / ".hermes"),
+           "PYTHONPATH": os.pathsep.join([str(REPO), real_python_env.get("PYTHONPATH", "")]).rstrip(os.pathsep),
            "PYTHONDONTWRITEBYTECODE": "1"}
     children = []
 
@@ -47,7 +48,10 @@ def cell(tmp_path):
             sys.modules[spec.name] = r
             spec.loader.exec_module(r)
         ''') + textwrap.dedent(code), encoding="utf-8")
-        proc = subprocess.Popen([sys.executable, str(script), str(root), *map(str, args)],
+        # ``real_python``, not sys.executable: on this host sys.executable is a uv launcher
+        # stub, so the child's real pid differs from Popen.pid and the parent would hand the
+        # wrong pid to the child as its identity (see the real_python fixture).
+        proc = subprocess.Popen([real_python, str(script), str(root), *map(str, args)],
                                 cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         children.append(proc)

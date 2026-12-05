@@ -96,6 +96,15 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    skipped_self_review: list[str] = field(default_factory=list)
+    """Review task ids the dispatcher refused to spawn because the handoff named
+    no reviewer and the implementer still owns the card — spawning it would run
+    the implementation profile over its own work. The card stays in ``review``
+    until a reviewer is named; the one-shot ``skipped_self_review`` event and
+    dispatcher comment come from :func:`hermes_cli.kanban_db._record_self_review_skip`.
+    Not a failure, and unlike ``skipped_per_profile_capped`` the condition does
+    not expire on its own — but it must stay VISIBLE, or a self-review card that
+    is skipped every tick looks identical to an empty review lane."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -115,6 +124,11 @@ class DispatchResult:
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
+    skipped_provider_capped: list[tuple[str, str, int, int]] = field(default_factory=list)
+    """``(task_id, provider_key, running_count, budget)`` deferred because the
+    run's resolved provider is at its ``kanban.provider_concurrency`` budget.
+    Picked up on a later tick; separate bucket so dashboards show "provider
+    busy" vs "stuck" (#123654)."""
     memory_pressure: Optional[str] = None
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
@@ -133,6 +147,7 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
+    provider_holds: dict[str, tuple[int, int]] = {}
     for res in results:
         if res is None:
             continue
@@ -140,11 +155,21 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts[reason] = counts.get(reason, 0) + 1
         if res.rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
+        for _task_id, provider_key, used, budget in res.skipped_provider_capped:
+            # One entry per provider: the tick-level hold reads
+            # ``held back: provider_budget[anthropic]=12/12`` (#123654).
+            prev = provider_holds.get(provider_key)
+            if prev is None or used > prev[0]:
+                provider_holds[provider_key] = (used, budget)
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
+    parts.extend(
+        f"provider_budget[{key}]={used}/{budget}"
+        for key, (used, budget) in sorted(provider_holds.items())
+    )
     if pressure:
         parts.append(f"memory_pressure={pressure}")
     return ", ".join(parts)
@@ -1039,6 +1064,16 @@ def _classify_dead_worker(
     """
     dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
     if task_id and not dead.rate_limited:
+        # Which tool was running, how long, and whether a receipt timeout preceded the death: the
+        # worker records this before it can die, so even a hard kill names its own death class.
+        try:
+            from agent.tool_call_diagnostics import worker_diag_suffix
+            diag = worker_diag_suffix(task_id)
+        except Exception:
+            diag = ""
+        if diag:
+            dead.error_text += f" [{diag}]"
+            dead.event_payload["worker_diag"] = diag
         worker_output = _worker_final_output(task_id, board=board)
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
@@ -1581,7 +1616,7 @@ def _dispatch_profile_allowlist(normalize_profile_name) -> Optional[frozenset]:
             type(exc).__name__, exc,
         )
         return frozenset()
-    if not isinstance(kanban, dict) or "dispatch_profiles" not in kanban:
+    if "dispatch_profiles" not in (kanban or {}):
         return None
     raw = kanban["dispatch_profiles"]
     if raw is None or (isinstance(raw, str) and not raw.strip()):
@@ -1715,15 +1750,28 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     return derive_default_max_in_progress()
 
 
-def configured_max_in_progress() -> Optional[int]:
-    """Read ``kanban.max_in_progress`` from config, or None when unset/invalid.
+def _configured_positive_kanban_int(key: str) -> Optional[int]:
+    """``kanban.<key>`` as an int >= 1, or None when unset/invalid/unreadable.
 
-    Shared so every dispatch entry point agrees on "explicitly configured": a
-    positive integer wins, anything else falls through to the derived default.
+    One reader for every cap the CLI and the dashboard honour, so those two
+    entry points agree on what "configured" means. Uses
+    the public ``load_config`` (not the readonly variant) so tests that stub the
+    config loader keep working and callers cannot mutate the shared cache.
+
+    This is the ONE value rule every dispatch entry point uses: the gateway's
+    ``_cap_int`` delegates to ``_positive_int`` here, so no second copy of the
+    table is left to drift. ``int(raw)`` with a ``>= 1`` floor, so
+    ``int(True) == 1`` — a bool is a cap of 1 on every entry point. (Whether
+    bool typos should be rejected at all is an upstream question; rejecting them
+    here alone would make the entry points disagree, and the disagreement would
+    fail OPEN on the dispatch side.) What still differs between the entry
+    points is what happens when the READ is not trustworthy, not how a value is
+    parsed — see ``configured_dispatch_caps`` (the lenient value resolver) and
+    ``trusted_dispatch_caps`` (the fail-closed gate the dashboard uses).
     """
     try:
-        from hermes_cli.config import load_config_readonly
-        raw = (load_config_readonly() or {}).get("kanban", {}).get("max_in_progress")
+        from hermes_cli.config import load_config
+        raw = (load_config() or {}).get("kanban", {}).get(key)
     except Exception:
         return None
     if raw is None:
@@ -1733,6 +1781,458 @@ def configured_max_in_progress() -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return ival if ival >= 1 else None
+
+
+def configured_max_in_progress() -> Optional[int]:
+    """Read ``kanban.max_in_progress`` from config, or None when unset/invalid.
+
+    Shared so every dispatch entry point agrees on "explicitly configured": a
+    positive integer wins, anything else falls through to the derived default.
+    """
+    return _configured_positive_kanban_int("max_in_progress")
+
+
+def configured_max_in_progress_per_profile() -> Optional[int]:
+    """Read ``kanban.max_in_progress_per_profile``, or None when unset/invalid (= uncapped)."""
+    return _configured_positive_kanban_int("max_in_progress_per_profile")
+
+
+# Per-provider concurrency budget (#123654): ``kanban.provider_concurrency``
+# maps a resolved provider key to how many workers may run against it at once.
+# A profile never identifies the backend — cards pin ``provider_override`` per
+# run and profiles can share one endpoint — so the budget is keyed on the
+# run's RESOLVED provider, exactly as the worker will resolve it: the task
+# override first, then the assignee profile's configured model/provider (with
+# the base URL disambiguating a bare ``custom`` endpoint). Unlisted providers
+# have no budget unless a ``default`` entry covers them. Over budget defers to
+# the next tick, never a kill — same as the existing caps.
+
+#: Fallback budget key inside ``kanban.provider_concurrency`` for providers
+#: with no explicit entry (``default: null`` = no budget, the default).
+PROVIDER_BUDGET_DEFAULT_KEY = "default"
+
+#: Key used when no provider resolves at all (the worker inherits default
+#: routing); still covered by a ``default`` budget entry when one is set.
+PROVIDER_KEY_UNRESOLVED = "auto"
+
+
+def normalize_provider_budgets(raw: Any) -> Optional[dict[str, int]]:
+    """Parse ``kanban.provider_concurrency`` into ``{provider_key: budget}``.
+
+    Non-mapping values, blank keys and non-positive budgets are dropped
+    (fail open = no budget); ``None`` when nothing budgetable remains so
+    callers can skip the per-tick accounting entirely.
+    """
+    if not isinstance(raw, dict):
+        return None
+    budgets: dict[str, int] = {}
+    for key, value in raw.items():
+        name = str(key).strip() if key is not None else ""
+        if not name:
+            continue
+        # exact match on the stripped key; case variants of one provider need
+        # separate entries until normalisation proves necessary.
+        amount = _positive_int(value, None)
+        if amount is not None:
+            budgets[name] = amount
+    return budgets or None
+
+
+def configured_provider_concurrency() -> Optional[dict]:
+    """Raw ``kanban.provider_concurrency`` mapping, or None when unset.
+
+    Returns the mapping un-normalized (normalization happens per tick in
+    :func:`_dispatch_once_locked`); every dispatch entry point routes through
+    this so all lanes agree on the configured budgets.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("provider_concurrency")
+    except Exception:
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _assignee_provider_config(assignee: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """``(provider, base_url)`` from the assignee profile's ``model:`` config.
+
+    ``(None, None)`` when the profile or its model section can't be read —
+    the run then counts under the unresolved key (fail open, never block
+    dispatch on config introspection). Module-level indirection is the test
+    seam, mirroring :func:`_system_memory_sample`.
+    """
+    if not assignee:
+        return None, None
+    try:
+        from hermes_cli.config import read_user_config_raw
+        from hermes_cli.profiles import resolve_profile_env
+        home = resolve_profile_env(assignee)
+        model_cfg = read_user_config_raw(Path(home) / "config.yaml").get("model", {})
+    except Exception:
+        return None, None
+    if isinstance(model_cfg, str):
+        return None, None
+    if isinstance(model_cfg, dict):
+        provider = (model_cfg.get("provider") or "").strip() or None
+        base_url = (model_cfg.get("base_url") or "").strip() or None
+        return provider, base_url
+    return None, None
+
+
+def resolve_run_provider_key(
+    *, provider_override: Optional[str] = None, assignee: Optional[str] = None,
+) -> str:
+    """Provider key a run counts against: task override first, then the
+    assignee profile's configured provider — exactly as the worker resolves it
+    (``task.provider_override`` becomes ``--provider`` on the worker command).
+    A bare ``custom`` endpoint is disambiguated by its base URL so two custom
+    endpoints don't share one budget. Never keyed on profile identity.
+    """
+    override = (provider_override or "").strip()
+    if override:
+        return override
+    provider, base_url = _assignee_provider_config(assignee)
+    provider = (provider or "").strip()
+    if not provider:
+        return PROVIDER_KEY_UNRESOLVED
+    if provider == "custom" and base_url:
+        return f"custom:{base_url}"
+    return provider
+
+
+def provider_budget_for(budgets: Optional[dict[str, int]], provider_key: str) -> Optional[int]:
+    """Budget for one resolved provider: exact entry wins, else ``default``.
+    ``None`` = no budget (fail open)."""
+    if not budgets:
+        return None
+    if provider_key in budgets:
+        return budgets[provider_key]
+    return budgets.get(PROVIDER_BUDGET_DEFAULT_KEY)
+
+
+def _count_running_tasks_per_provider_local(
+    conn: sqlite3.Connection,
+) -> dict[str, int]:
+    """``{resolved_provider_key: running_count}`` for ONE board's DB.
+
+    Every row pays one profile-config read at most (cached per profile file),
+    and a row whose provider can't be resolved counts under the unresolved
+    key rather than bricking the tick.
+    """
+    counts: dict[str, int] = {}
+    try:
+        rows = conn.execute(
+            "SELECT assignee, provider_override FROM tasks WHERE status = 'running'"
+        ).fetchall()
+    except Exception:
+        return counts
+    for row in rows:
+        try:
+            key = resolve_run_provider_key(
+                provider_override=row["provider_override"], assignee=row["assignee"],
+            )
+        except Exception:
+            key = PROVIDER_KEY_UNRESOLVED
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def count_running_tasks_per_provider(
+    conn: sqlite3.Connection, board: Optional[str] = None
+) -> dict[str, int]:
+    """``{resolved_provider_key: running_count}`` fleet-wide, for ``board``'s tick.
+
+    This board's DB plus every OTHER board's. The budget bounds the provider
+    endpoint, not the board, and each board's tick only sees its own DB — so
+    without the fold a budget of N is effectively N x active boards, exactly
+    the multiplication :func:`count_running_tasks_other_boards` guards against
+    for the host cap. Fails open per board.
+    """
+    counts = _count_running_tasks_per_provider_local(conn)
+    for key, other in count_running_tasks_other_boards_by_provider(board).items():
+        counts[key] = counts.get(key, 0) + other
+    return counts
+
+
+def count_running_tasks_other_boards_by_provider(
+    board: Optional[str] = None,
+) -> dict[str, int]:
+    """Per-provider ``running`` counts across every board EXCEPT ``board``.
+
+    Sibling of :func:`count_running_tasks_other_boards` for the per-provider
+    budget (#123654): same path matching (so ``HERMES_KANBAN_DB``, which pins
+    every board to one file, yields no extra boards) and same fail-open
+    semantics.
+    """
+    counts: dict[str, int] = {}
+    try:
+        current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
+    except Exception:
+        current_path = None
+    try:
+        boards = _kb.list_boards(include_archived=False)
+    except Exception:
+        return counts
+    for meta in boards:
+        slug = meta.get("slug") or _kb.DEFAULT_BOARD
+        try:
+            path = _kb.kanban_db_path(board=slug).expanduser()
+            resolved = str(path.resolve())
+            if current_path is not None and resolved == current_path:
+                continue
+            if not path.exists():
+                continue
+            other = _kbc.connect(board=slug)
+            try:
+                for key, n in _count_running_tasks_per_provider_local(other).items():
+                    counts[key] = counts.get(key, 0) + n
+            finally:
+                with contextlib.suppress(Exception):
+                    other.close()
+        except Exception:
+            continue
+    return counts
+
+
+def provider_budget_summary(
+    conn: sqlite3.Connection, budgets: Optional[dict[str, int]],
+) -> str:
+    """One-line ``kanban.provider_concurrency`` usage for diagnostics output:
+    ``"anthropic 3/12, openai 1/5"``, ``"no per-provider budget configured"``
+    when unset, or ``"no running workers"`` when idle."""
+    if not budgets:
+        return "no per-provider budget configured"
+    running = count_running_tasks_per_provider(conn)
+    parts = []
+    for key in sorted(budgets):
+        if key == PROVIDER_BUDGET_DEFAULT_KEY:
+            continue
+        parts.append(f"{key} {running.get(key, 0)}/{budgets[key]}")
+    if PROVIDER_BUDGET_DEFAULT_KEY in budgets:
+        parts.append(f"default {budgets[PROVIDER_BUDGET_DEFAULT_KEY]}")
+    if running and not parts:
+        return "no per-provider budget configured"
+    return ", ".join(parts) if parts else "no running workers"
+
+
+def configured_max_spawn() -> Optional[int]:
+    """``kanban.max_spawn`` as an int >= 0, or None when unset/invalid.
+
+    ``max_spawn`` is the one cap whose ZERO is meaningful: ``max_spawn: 0`` is the
+    documented PAUSE ("start no workers on this board"), not "unset". Every other
+    cap treats 0 as junk and falls back to its default, which for ``max_spawn``
+    would silently mean "spawn without limit" — the opposite of what the operator
+    wrote. So this reader keeps an integer 0 and returns it.
+
+    Everything else goes through the shared rule ``_positive_int`` (the one value
+    rule every dispatch entry point uses: ``int(raw)`` with a ``>= 1`` floor, so
+    ``True`` is a cap of 1 and ``2.5`` is a cap of 2). Keeping one parser is the
+    point: a second copy of the table is exactly how the entry points drift apart,
+    and here the drift fails OPEN — the dashboard would spawn more workers than the
+    gateway while reading the same config.
+
+    ``False`` is the one value the shared rule cannot express here: ``int(False)``
+    is 0, which under a 0-floor means "pause", while every other entry point reads
+    ``False`` as "not a cap". A pause and an absent cap are opposite instructions,
+    so ``False`` returns None rather than silently pausing the board.
+
+    ``None`` means "not configured" — the caller keeps whatever default it had.
+    """
+    try:
+        from hermes_cli.config import load_config
+        raw = (load_config() or {}).get("kanban", {}).get("max_spawn")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    if raw is False:
+        # ``int(False) == 0`` would read as the pause; every other entry point
+        # reads a bool False as "no cap". Opposite instructions — so refuse it.
+        return None
+    if isinstance(raw, int) and raw == 0:
+        # The pause. An integer zero, not a bool, not a float.
+        return 0
+    return _positive_int(raw, None)  # type: ignore[return-value]
+
+
+def configured_dispatch_caps() -> tuple[Optional[int], Optional[int]]:
+    """``(max_in_progress, max_in_progress_per_profile)`` as config resolves them,
+    for the CLI ``kanban dispatch`` and the dashboard's ``POST /dispatch`` to hand to
+    ``dispatch_once``: an explicit ``kanban.max_in_progress`` wins, unset falls
+    back to the memory-derived default; an unset per-profile cap stays None
+    (uncapped). Both entry points read through this one resolver, so a UI nudge
+    cannot out-spawn the CLI.
+
+    Upstream mapping: this is upstream issue #120651's proposed
+    ``resolve_dispatch_caps()``. That issue is still open with no PR, so the
+    local name stands — check the issue's final shape before renaming at rebase
+    time. The VALUE rule is shared with the gateway: its ``_cap_int`` delegates
+    to ``kanban_db_dispatch._positive_int``, so no second copy of the table can
+    drift. What still differs is the TRUST of the read, not the value: this
+    resolver stays lenient — an unreadable config falls back to "unset" (fail
+    OPEN — per-profile uncapped, ``max_in_progress`` to the memory-derived
+    default) — because a one-shot dispatch has no last-good cap to keep, while
+    the gateway's ``refresh_caps`` catches ``_UntrustedCapRead`` and keeps its
+    current caps (fail CLOSED). Unifying that read-trust gap is #120651 / card
+    ``t_c5f03772``; do not delete the gateway guard.
+
+    The dashboard does NOT call this resolver directly: it goes through
+    :func:`trusted_dispatch_caps`, which resolves the VALUES here (so the
+    numbers are the same ones this resolver produces) behind a fail-closed
+    read gate. Only the one-shot CLI still reads through this resolver alone.
+    """
+    return (
+        resolve_max_in_progress(configured_max_in_progress()),
+        configured_max_in_progress_per_profile(),
+    )
+
+
+class UntrustedDispatchCaps(RuntimeError):
+    """The dispatch caps could not be read with confidence.
+
+    Raised instead of resolving an untrustworthy config as "no cap". On a
+    dispatch path "no cap" means UNCAPPED, so a read that cannot be trusted
+    must not silently lift the limit. The gateway raises its own
+    ``_UntrustedCapRead`` for the same conditions and keeps its last-good
+    caps instead; a one-shot dispatch has no last-good cap to keep, so it
+    refuses.
+    """
+
+
+# The caps a dispatch path honours, in the order the gateway checks them.
+_DISPATCH_CAP_KEYS = ("max_spawn", "max_in_progress", "max_in_progress_per_profile")
+
+
+def _assert_dispatch_caps_usable(raw: dict, kanban_cfg: dict) -> None:
+    """Every cap the operator WROTE must be readable as a value.
+
+    Mirrors the gateway's live-cap rule (``_live_caps`` in
+    ``gateway/kanban_watchers_dispatcher.py``) so the two entry points cannot
+    drift: a cap that is ABSENT stays unset ("no cap"), which is a legitimate
+    state; a cap that is PRESENT but unusable (a word, a float, a value below
+    the ``>= 1`` floor) is junk the gateway refuses to dispatch on, so this
+    path must not read it as "no cap" either. ``max_spawn: 0`` is the
+    documented pause, not junk.
+
+    The dropped-key check is the gateway's: a load that lost a cap the file
+    sets came from a truncated file, so the value it would hand to
+    ``dispatch_once`` is not the value the operator wrote. A key the managed
+    overlay sets (``null`` included) legitimately replaces the file's value,
+    so it is exempt from THAT check only — a managed value that is itself
+    junk is still junk, and is still refused here.
+
+    Which cap is consumed where: ``max_in_progress`` and
+    ``max_in_progress_per_profile`` are HOST caps — they bound how many
+    workers run at once, so every dispatch path passes them down and this
+    check guards them. ``max_spawn`` is a PER-DISPATCH cap — it bounds how
+    many workers ONE dispatch call may start, so the paths that consume it
+    are the ones that pass ``max_spawn`` to ``dispatch_once``: the gateway
+    tick, the standalone daemon, the one-shot CLI and the dashboard nudge.
+    An integer ``max_spawn: 0`` is the documented PAUSE ("start no workers")
+    and is accepted here, not junk; every other unusable value is refused.
+    """
+    from hermes_cli.managed_scope import load_managed_config
+
+    managed_kanban = (load_managed_config() or {}).get("kanban")
+    managed_keys = managed_kanban.keys() if isinstance(managed_kanban, dict) else ()
+    raw_kanban = raw.get("kanban") or {}
+    dropped = [
+        key for key in _DISPATCH_CAP_KEYS
+        if key not in managed_keys
+        and raw_kanban.get(key) is not None
+        and kanban_cfg.get(key) is None
+    ]
+    if dropped:
+        raise UntrustedDispatchCaps(
+            f"the load lost kanban.{dropped[0]} that config.yaml sets (a save interleaved it)")
+    for key in _DISPATCH_CAP_KEYS:
+        value = kanban_cfg.get(key)
+        if value is None:
+            continue  # absent: unset, not junk
+        if key == "max_spawn" and isinstance(value, int) and not isinstance(value, bool) and value == 0:
+            continue  # 0 is the pause
+        if _positive_int(value, None) is None:  # type: ignore
+            raise UntrustedDispatchCaps(f"kanban.{key}={value!r} is not an integer >= 1")
+
+
+def _read_trusted_dispatch_config() -> tuple[dict, Any]:
+    """Read the config for a dispatch and refuse an untrustworthy read.
+
+    Mirrors the gateway's live-cap trust rule (``_live_caps`` in
+    ``gateway/kanban_watchers_dispatcher.py``) on the conditions that decide
+    whether a cap can be trusted, with one deliberate difference: an ABSENT
+    ``config.yaml`` is the ordinary "nothing configured" state (a fresh
+    install has no config file), so it stays unset instead of refusing. An
+    existing but empty file is a mid-save truncation and refuses.
+
+    Returns the merged config and the file signature the read was validated
+    against, so the caller can prove the caps it resolves afterwards came from
+    the same bytes.
+
+    Raises :class:`UntrustedDispatchCaps` when the read cannot be trusted.
+    """
+    from hermes_cli.config import get_config_path, load_config, read_raw_config
+    from hermes_cli.config_backend import config_cache_version_or_none
+    from hermes_cli.config_read_errors import FailedConfigRead
+
+    path = get_config_path()
+    try:
+        before = config_cache_version_or_none(path)
+        raw = read_raw_config()
+        merged = load_config()
+        after = config_cache_version_or_none(path)
+    except Exception as exc:  # health: allow BLE001 -- a config read can raise OSError/YAML/decode mid-write
+        raise UntrustedDispatchCaps(f"cannot load config: {exc}") from exc
+    # Two reads: a save landing between them pairs one file's checks with another file's caps.
+    if before != after:
+        raise UntrustedDispatchCaps("config.yaml changed during the read")
+    if isinstance(raw, FailedConfigRead) or isinstance(merged, FailedConfigRead):
+        raise UntrustedDispatchCaps("config.yaml could not be read")
+    try:
+        exists = path.exists()
+    except OSError:
+        exists = False
+    if exists and not raw:
+        raise UntrustedDispatchCaps("config.yaml is empty")
+    kanban_cfg = merged.get("kanban")
+    # The loader ignores a bare ``kanban:`` (a file cut off mid-save), so check the file itself.
+    if not isinstance(kanban_cfg, dict) or ("kanban" in raw and not isinstance(raw.get("kanban"), dict)):
+        raise UntrustedDispatchCaps("the kanban section is not a mapping")
+    _assert_dispatch_caps_usable(raw, kanban_cfg)
+    return merged, after
+
+
+def trusted_dispatch_caps() -> tuple[Optional[int], Optional[int]]:
+    """``(max_in_progress, max_in_progress_per_profile)`` from a TRUSTED read.
+
+    The same VALUE rule as :func:`configured_dispatch_caps` — the same
+    ``_positive_int`` table and the same "an unset host cap falls back to the
+    memory-derived default" rule, resolved through that same shared resolver,
+    so the caps a dispatch applies never depend on which entry point read them
+    — but the READ is fail-closed: an unreadable, half-written or otherwise
+    untrustworthy config raises :class:`UntrustedDispatchCaps` instead of
+    resolving to "no cap".
+
+    Absent caps stay unset (a fresh install has no ``config.yaml`` and must
+    still dispatch); only a cap the operator WROTE that cannot be read as a
+    valid value, or a config that cannot be read at all, is untrusted.
+
+    The one-shot CLI keeps the lenient :func:`configured_dispatch_caps`
+    reading — the P2-d parity test pins it — so the CLI and this reader
+    differ in TRUST, never in VALUE.
+    """
+    from hermes_cli.config import get_config_path
+    from hermes_cli.config_backend import config_cache_version_or_none
+
+    _merged, version = _read_trusted_dispatch_config()
+    # The VALUES come from the shared resolver the CLI uses, so the seam the
+    # CLI and the dashboard share stays the single source of the numbers.
+    caps = configured_dispatch_caps()
+    # The resolver re-reads the (mtime-cached) config; prove those numbers
+    # came from the bytes the gate just validated.
+    if config_cache_version_or_none(get_config_path()) != version:
+        raise UntrustedDispatchCaps("config.yaml changed during the read")
+    return caps
 
 
 def count_running_tasks(conn: sqlite3.Connection) -> int:
@@ -1752,14 +2252,21 @@ def count_running_tasks(conn: sqlite3.Connection) -> int:
         return 0
 
 
-def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
-    """Total ``running`` tasks across every board EXCEPT ``board``.
+def _running_tasks_other_boards(board: Optional[str] = None) -> tuple[int, dict[str, int]]:
+    """``(total, {assignee: n})`` for ``running`` tasks on every board EXCEPT ``board``.
 
-    Caps bound the HOST, but each board's tick only sees its own DB; without
-    this a derived cap of N gets multiplied by the number of active boards.
-    Boards are matched by resolved DB path, so ``HERMES_KANBAN_DB`` (pins every
-    board to one file) yields 0. Fails open per board.
+    Caps bound the HOST and each SEAT, but each board's tick only sees its own
+    DB; without this a cap of N gets multiplied by the number of active boards.
+    One GROUP BY per board answers both halves — the host total
+    (``max_in_progress``) and the per-assignee split
+    (``max_in_progress_per_profile``) — so the board × seat accounting costs no
+    extra connection per tick over the total-only version it replaced.
+    ``NULL``-assignee rows count toward the total but toward no profile. Boards
+    are matched by resolved DB path, so ``HERMES_KANBAN_DB`` (pins every board
+    to one file) yields ``(0, {})``. Fails open per board.
     """
+    total = 0
+    by_assignee: dict[str, int] = {}
     try:
         current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
     except Exception:
@@ -1767,8 +2274,7 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     try:
         boards = _kb.list_boards(include_archived=False)
     except Exception:
-        return 0
-    total = 0
+        return total, by_assignee
     for meta in boards:
         slug = meta.get("slug") or _kb.DEFAULT_BOARD
         try:
@@ -1780,13 +2286,40 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
                 continue
             other = _kbc.connect(board=slug)
             try:
-                total += count_running_tasks(other)
+                # fetchall() before close(): the rows must outlive the connection.
+                rows = other.execute(
+                    "SELECT assignee, COUNT(*) AS n FROM tasks "
+                    "WHERE status = 'running' "
+                    "GROUP BY assignee"
+                ).fetchall()
             finally:
                 with contextlib.suppress(Exception):
                     other.close()
+            for row in rows:
+                n = int(row["n"])
+                total += n
+                name = row["assignee"]
+                if name:
+                    by_assignee[name] = by_assignee.get(name, 0) + n
         except Exception:
             continue
-    return total
+    return total, by_assignee
+
+
+def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
+    """Total ``running`` tasks across every board EXCEPT ``board``. See
+    :func:`_running_tasks_other_boards` for the resolution/fail-open rules."""
+    return _running_tasks_other_boards(board)[0]
+
+
+def count_running_tasks_by_assignee_other_boards(board: Optional[str] = None) -> dict[str, int]:
+    """``{assignee: n}`` of ``running`` tasks on every board EXCEPT ``board``.
+
+    The seat half of the board × seat cap: without it
+    ``max_in_progress_per_profile`` only counts this board, so N boards let one
+    profile run N × the cap. See :func:`_running_tasks_other_boards`.
+    """
+    return _running_tasks_other_boards(board)[1]
 
 
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
@@ -1822,6 +2355,7 @@ def dispatch_once(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    provider_concurrency: Optional[dict] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -1845,6 +2379,7 @@ def dispatch_once(
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
+            provider_concurrency=provider_concurrency,
         )
 
     try:
@@ -1894,12 +2429,26 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    provider_budgets: Optional[dict[str, int]] = None,
+    provider_running: Optional[dict[str, int]] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
     skip is recorded on ``result``.
     """
     task_id = row["id"]
+    # The run's resolved provider (task override first, then the assignee
+    # profile) — the ONLY key the provider budget is charged to (#123654).
+    # Read once per row; the row carries provider_override so no extra query.
+    provider_key: Optional[str] = None
+    if provider_budgets is not None:
+        try:
+            row_override = row["provider_override"]
+        except (KeyError, IndexError, TypeError):
+            row_override = None
+        provider_key = resolve_run_provider_key(
+            provider_override=row_override, assignee=assignee,
+        )
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
     # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
@@ -1921,6 +2470,35 @@ def _dispatch_lane_task(
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
         return False
+    # Self-review handoff (#90002). A review card whose newest handoff named no
+    # reviewer and whose implementer is still its assignee would spawn that same
+    # profile to review its own work. ``claim_review_task`` refuses the claim, but
+    # a refusal discovered only at claim time is invisible: the review lane has
+    # already burned its spawn slot for the tick, and the result carries no trace.
+    # Refuse it here instead — same predicate and same one-shot diagnostic as the
+    # claim-side guard, which stays as defence in depth for direct claimers.
+    #
+    # Gated on the lane on purpose: ``_self_review_handoff`` only looks at the
+    # newest ``review_requested`` event and says nothing about the card's status,
+    # so a ``changes_requested`` rework card (status ``ready``, implementer still
+    # the assignee, ``reviewer`` None) matches the same predicate. Ready cards
+    # never go through ``claim_review_task``, so they must not be bucketed here.
+    #
+    # Gated on satisfied parents too, to keep ``claim_review_task``'s order: that
+    # function re-checks parents FIRST and demotes a ``review`` card with a
+    # reopened ancestor to ``todo`` + ``dependency_wait`` before it ever looks at
+    # the self-review handoff. Refusing here first would swallow that demotion:
+    # the card would sit in ``review`` forever and nobody would redo it after the
+    # ancestor went ``done`` again. So when parents are unsatisfied, fall through
+    # and let the claim path perform its dependency handoff.
+    if lane == "review" and _kb._parents_satisfied(conn, task_id):
+        implementer = _kb._self_review_handoff(conn, task_id)
+        if implementer is not None:
+            result.skipped_self_review.append(task_id)
+            if not dry_run:
+                with _kb.write_txn(conn):
+                    _kb._record_self_review_skip(conn, task_id, implementer)
+            return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
     if per_profile_cap is not None:
@@ -1928,6 +2506,15 @@ def _dispatch_lane_task(
         if current >= per_profile_cap:
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
+    # Per-provider budget: the provider becomes the bottleneck once the host
+    # stops being it. Over budget defers to the next tick, never a kill.
+    if provider_budgets is not None and provider_key is not None:
+        budget = provider_budget_for(provider_budgets, provider_key)
+        if budget is not None:
+            used = (provider_running or {}).get(provider_key, 0)
+            if used >= budget:
+                result.skipped_provider_capped.append((task_id, provider_key, used, budget))
+                return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
@@ -1944,10 +2531,13 @@ def _dispatch_lane_task(
         return False
 
     def _count_spawn(name: str) -> None:
-        # Later rows in this tick respect the per-profile cap; subsequent
-        # ticks re-query from the DB.
+        # Later rows in this tick respect the per-profile cap AND the
+        # provider budget; subsequent ticks re-query from the DB.
         if per_profile_cap is not None and name:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
+        if provider_budgets is not None and provider_key is not None:
+            running = provider_running if provider_running is not None else {}
+            running[provider_key] = running.get(provider_key, 0) + 1
 
     if dry_run:
         result.spawned.append((task_id, assignee, ""))
@@ -2040,6 +2630,7 @@ def _tick_spawn_budget(
     max_spawn: Optional[int],
     max_in_progress: Optional[int],
     board: Optional[str],
+    other_running_total: Optional[int] = None,
 ) -> tuple[bool, Optional[int]]:
     """``(may_spawn, spawn_budget)`` for this tick; ``budget None`` = uncapped.
 
@@ -2048,6 +2639,11 @@ def _tick_spawn_budget(
     by N every tick. ``max_in_progress`` is a HOST-level cap: running workers on
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
+
+    ``other_running_total`` lets ``_dispatch_once_locked`` hand over the
+    cross-board total it already enumerated for the per-profile cap, so one pass
+    over the other boards serves both caps; ``None`` (any other caller) counts
+    here as before.
     """
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
@@ -2064,7 +2660,12 @@ def _tick_spawn_budget(
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
-        total_running = running_count + count_running_tasks_other_boards(board)
+        other_running = (
+            other_running_total
+            if other_running_total is not None
+            else count_running_tasks_other_boards(board)
+        )
+        total_running = running_count + other_running
         if total_running >= max_in_progress:
             return False, None
         remaining = max_in_progress - total_running
@@ -2097,7 +2698,7 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, provider_override FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -2109,27 +2710,58 @@ def _any_spawnable_review(
     *,
     per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
+    provider_budgets: Optional[dict[str, int]] = None,
+    provider_running: Optional[dict[str, int]] = None,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
     Unimportable profiles fail open only when no allowlist is set. A
-    review row that :func:`_dispatch_lane_task` would refuse this tick — its
-    assignee already at the per-profile cap, or respawn-guarded — cannot
+    review row that :func:`_dispatch_lane_task` would refuse this tick — a
+    self-review handoff (no reviewer named, implementer still the assignee),
+    a card whose parents are no longer satisfied (``claim_review_task``
+    demotes it to ``todo`` instead of spawning), its assignee already at the
+    per-profile cap, or respawn-guarded — cannot
     consume the reservation, so it must not withhold capacity from an
-    otherwise ready task (one such row would pin ``ready_budget`` to 0).
+    otherwise ready task (one such row would pin ``ready_budget`` to 0; a
+    self-review row would do it every tick, since nothing expires it).
     """
     if not review_rows:
         return False
     profile_exists = _profile_exists_fn()
     running = per_profile_running or {}
+    prov_running = provider_running or {}
     for row in review_rows:
         assignee = row["assignee"]
         if not assignee:
             continue
         if profile_exists is not None and not profile_exists(assignee):
             continue
+        # Two reasons a review row cannot consume the reservation, judged
+        # separately because they have different outcomes in the lane loop:
+        # * unsatisfied parents — ``claim_review_task`` demotes the card to
+        #   ``todo`` (+ ``dependency_wait``) this tick, so it spawns nothing;
+        # * self-review handoff (parents satisfied) — the lane loop refuses it
+        #   on EVERY tick, so counting it as spawnable pins ``ready_budget``
+        #   down by one slot forever.
+        # Either way the row consumes no spawn slot, so it must not withhold
+        # capacity from an otherwise ready task.
+        if not _kb._parents_satisfied(conn, row["id"]):
+            continue
+        if _kb._self_review_handoff(conn, row["id"]) is not None:
+            continue
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
             continue
+        if provider_budgets is not None:
+            try:
+                row_override = row["provider_override"]
+            except (KeyError, IndexError, TypeError):
+                row_override = None
+            key = resolve_run_provider_key(
+                provider_override=row_override, assignee=assignee,
+            )
+            budget = provider_budget_for(provider_budgets, key)
+            if budget is not None and prov_running.get(key, 0) >= budget:
+                continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True
     return False
@@ -2167,6 +2799,7 @@ def _dispatch_once_locked(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    provider_concurrency: Optional[dict] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -2178,11 +2811,33 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
+    # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
+    # workloads from melting a single profile's local model / API quota / browser pool while leaving
+    # other profiles idle.
+    per_profile_cap = max_in_progress_per_profile if (
+        isinstance(max_in_progress_per_profile, int)
+        and max_in_progress_per_profile > 0
+    ) else None
+    # Board x seat: ONE enumeration of the other boards feeds both caps — the host total
+    # (max_in_progress) and the per-assignee split (max_in_progress_per_profile). The host cap
+    # cannot wait: ``_tick_spawn_budget`` needs the cross-board total to decide whether this tick
+    # spawns at all. The seat-only case (no host cap configured) enumerates AFTER that decision,
+    # so a locked / memory-pressured tick that spawns nothing pays for no board walk.
+    other_running_total: Optional[int] = None
+    other_running_by_assignee: dict[str, int] = {}
+    enumerated_other_boards = False
+    if max_in_progress is not None:
+        other_running_total, other_running_by_assignee = _running_tasks_other_boards(board)
+        enumerated_other_boards = True
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
+        other_running_total=other_running_total,
     )
     if not may_spawn:
         return result
+    if per_profile_cap is not None and not enumerated_other_boards:
+        _other_total, other_running_by_assignee = _running_tasks_other_boards(board)
 
     ready_rows = _lane_rows(conn, "ready")
     # Review rows are enumerated up front so the budget split can see whether
@@ -2192,14 +2847,8 @@ def _dispatch_once_locked(
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick.
-    per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
-        isinstance(max_in_progress_per_profile, int)
-        and max_in_progress_per_profile > 0
-    ) else None
+    # The seat is HOST-wide too: this board's running rows PLUS the same assignee's
+    # running rows on every other board, else N boards let one profile run N x the cap.
     per_profile_running: dict[str, int] = {}
     if per_profile_cap is not None:
         for prow in conn.execute(
@@ -2208,6 +2857,17 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
+        for assignee, other_running in other_running_by_assignee.items():
+            per_profile_running[assignee] = per_profile_running.get(assignee, 0) + other_running
+    # Per-provider budget (#123654). Deferred tasks go to
+    # skipped_provider_capped — "provider busy, retry later". Resolved BEFORE
+    # the review reservation so the reservation sees which review rows the
+    # lane loop would refuse this tick. None = unbudgeted, skip accounting.
+    provider_budgets = normalize_provider_budgets(provider_concurrency)
+    provider_running: dict[str, int] = {}
+    if provider_budgets is not None:
+        # Fleet-wide: other boards' workers hit the same endpoint (#123654 review).
+        provider_running = count_running_tasks_per_provider(conn, board=board)
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
@@ -2216,12 +2876,14 @@ def _dispatch_once_locked(
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        provider_budgets=provider_budgets, provider_running=provider_running,
     ):
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        provider_budgets=provider_budgets, provider_running=provider_running,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
@@ -2676,9 +3338,30 @@ def run_daemon(
 
     Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on
     SIGINT / SIGTERM so it is systemd-friendly. ``stop_event`` and ``on_tick``
-    are test hooks. Each tick resolves ``kanban.max_in_progress`` exactly like
-    the gateway dispatcher and ``hermes kanban dispatch`` — the standalone
-    daemon must not be the one uncapped entry point.
+    are test hooks.
+
+    Each tick resolves BOTH concurrency caps through the shared reader the CLI
+    and the dashboard use (``configured_dispatch_caps``), so
+    ``kanban.max_in_progress_per_profile`` is applied here too: it used to be
+    dead config on this path, which forwarded only the host cap, so one profile
+    could hold every seat the host budget allowed.
+
+    ``kanban.max_spawn`` is resolved the same way: the startup argument wins when
+    given, and otherwise this daemon falls back to the configured value, read per
+    tick so an operator edit applies without a restart. Before, this path took
+    ``max_spawn`` from the startup argument only and forwarded it verbatim, so a
+    configured ``max_spawn: 0`` (the documented PAUSE) was ignored here and the
+    daemon started workers anyway — the same defect the dashboard had. The
+    fallback keeps the CLI's shape (``explicit argument, else the config``).
+
+    The READ is fail-closed, like the gateway's per-tick re-read: an
+    unreadable, half-written or otherwise untrustworthy config keeps the last
+    trusted caps instead of resolving to "no cap" — on a dispatch path "no
+    cap" means UNCAPPED. This daemon is a loop, so it has a last-good cap to
+    keep (the gateway keeps the same way); before the first trusted read there
+    is none, so that tick dispatches nothing rather than dispatching
+    unlimited. The one-shot CLI keeps the lenient reading instead — it has no
+    last-good cap to keep, and the P2-d parity test pins that.
     """
     import threading
 
@@ -2697,17 +3380,50 @@ def run_daemon(
                 with contextlib.suppress(ValueError, OSError):
                     signal.signal(sig, _handle)
 
+    last_trusted_caps: Optional[tuple[Optional[int], Optional[int]]] = None
+    cap_read_warned = False
+
     while not stop_event.is_set():
         try:
             # Re-resolved every tick (config load is mtime-cached) so operator
             # edits apply without a restart.
-            max_in_progress = resolve_max_in_progress(configured_max_in_progress())
+            try:
+                caps = trusted_dispatch_caps()
+            except UntrustedDispatchCaps as exc:
+                if not cap_read_warned:
+                    print(
+                        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] WARN dispatcher cap read "
+                        f"failed ({exc}); keeping the current caps",
+                        file=sys.stderr, flush=True,
+                    )
+                    cap_read_warned = True
+                if last_trusted_caps is None:
+                    # No trusted cap has ever been read: dispatching now would
+                    # mean "no cap", which on a dispatch path means unlimited.
+                    stop_event.wait(timeout=interval)
+                    continue
+                caps = last_trusted_caps
+            else:
+                cap_read_warned = False
+                last_trusted_caps = caps
+            max_in_progress, max_in_progress_per_profile = caps
+            # ``max_spawn``: an explicit startup argument wins; otherwise the
+            # configured value (read per tick, so an operator edit applies without
+            # a restart). ``configured_max_spawn`` keeps an integer 0, which is the
+            # documented pause; without this fallback the daemon ignored
+            # ``kanban.max_spawn: 0`` entirely and started workers anyway.
+            effective_max_spawn = max_spawn if max_spawn is not None else configured_max_spawn()
+            # Per-provider concurrency budget (#123654), read per tick so an
+            # operator edit applies without a restart.
+            provider_concurrency = configured_provider_concurrency()
             with contextlib.closing(_kbc.connect()) as conn:
                 res = dispatch_once(
                     conn,
-                    max_spawn=max_spawn,
+                    max_spawn=effective_max_spawn,
                     max_in_progress=max_in_progress,
+                    max_in_progress_per_profile=max_in_progress_per_profile,
                     failure_limit=failure_limit,
+                    provider_concurrency=provider_concurrency,
                 )
             if on_tick is not None:
                 with contextlib.suppress(Exception):

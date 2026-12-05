@@ -87,7 +87,7 @@ async def run(params, board_db):
                     f' (HTTP {status})' if status else '')
                 raise GatewayClientError(f'Kanban owner silent for {claim.silent_for():.0f}s: {detail}') from exc
         else:
-            return _exit_code(receipt, params, board_db)
+            return _exit_code(receipt, params, board_db, claim.session_id)
         failures = 1 if claim.answered != seen else failures + 1
         # Jittered (1-2 s first, up to 16 s): workers of one dead owner do not all redial, and so
         # start a replacement, in the same instant.
@@ -128,10 +128,15 @@ async def _await_receipt(client, params, board_db, claim):
     return receipt
 
 
-def _exit_code(receipt, params, board_db):
+def _exit_code(receipt, params, board_db, session_id=None):
     from hermes_cli.gateway_client import GatewayClientError
     if receipt['status'] == 'unknown':
-        raise GatewayClientError('Kanban execution unknown; retained by owner')
+        # Name the death class on the board instead of leaving 'managed_worker_failed': which tool
+        # was running, for how long, and whether a persistence receipt timed out first.
+        from agent.tool_call_diagnostics import describe_failure
+        detail = describe_failure(session_id)
+        raise GatewayClientError('Kanban execution unknown; retained by owner'
+                                 + (f' | {detail}' if detail else ''))
     from gateway.session_kanban import worker_result
     result = worker_result(board_db, params)
     # The attempt's reply ends the log, as a one-shot worker's did: crash diagnostics quote it.

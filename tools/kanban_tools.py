@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import re
 import time
 from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
@@ -158,8 +159,7 @@ def _kanban_handler(tool_name: str) -> Callable:
         def wrapper(args: dict, **kw) -> str:
             try:
                 # Reject typos before a handoff can succeed without its artifacts.
-                schema = registry.get_schema(tool_name)
-                properties = schema["parameters"]["properties"] if schema is not None else {}
+                properties = registry.get_schema(tool_name)["parameters"]["properties"]
                 allowed = set(properties) | _UNDECLARED_ARGS.get(tool_name, frozenset())
                 unknown = sorted(set(args) - allowed)
                 _check(not unknown,
@@ -425,7 +425,6 @@ def _parse_bool_arg(args: dict, name: str) -> bool:
         return bool(value)
     parsed = _BOOL_WORDS.get(str(value).strip().lower())
     _check(parsed is not None, f"{name} must be a boolean or 'true'/'false'")
-    assert parsed is not None
     return parsed
 
 
@@ -562,9 +561,7 @@ def register_current_worker_from_env() -> bool:
     the caller must exit. Anything unreadable (no run id, delegate child, board error)
     lets the worker run, as before."""
     tid = os.environ.get("HERMES_KANBAN_TASK")
-    if not tid:
-        return True
-    run_id = _worker_run_id(tid)
+    run_id = _worker_run_id(tid) if tid else None
     if run_id is None or _is_delegated_child_context():
         return True
     try:
@@ -597,14 +594,13 @@ def heartbeat_current_worker_from_env() -> bool:
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
-            ops: tuple[tuple[str, Callable[[], Any]], ...] = (
-                ("heartbeat_claim", lambda: kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))),
-                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid))),
-            )
+            ops = ((kb.heartbeat_claim, {"claimer": os.environ.get("HERMES_KANBAN_CLAIM_LOCK")}),
+                   (kbd.heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid)}))
             succeeded = True
-            for op, call_op in ops:
+            for fn, kwargs in ops:
+                op = fn.__name__
                 try:
-                    succeeded = bool(call_op()) and succeeded
+                    succeeded = bool(fn(conn, tid, **kwargs)) and succeeded
                 except PermissionError as exc:
                     # The board fence rejected the worker's own liveness write: this process
                     # inherited HERMES_DELEGATED_CHILD_CONTEXT next to HERMES_KANBAN_TASK, so it is
@@ -918,6 +914,13 @@ def _handle_request_review(args: dict, **kw) -> str:
                f"Installed profiles: {', '.join(list_profile_names())}")
     with _board(args.get("board")) as (kb, conn):
         _goal_gate("kanban_request_review", kb.get_task(conn, tid), tid, summary)
+        # Review independence (P2-f, upstream #158801/#159432): refuse a handoff
+        # that names the implementer, and refuse the null-reviewer shape that
+        # would leave the card in `review` on the profile that did the work.
+        # Deliberately outside the `force` semantics below: force skips the run
+        # ownership fence, never this check.
+        conflict = kb.self_review_conflict(conn, tid, reviewer)
+        _check(conflict is None, conflict or "")
         try:
             ok, fail_reason = kb.request_review(
                 conn, tid, summary=summary, metadata=metadata, reviewer=reviewer,
@@ -1004,18 +1007,103 @@ def _store_attachment(board, tid, filename, data, content_type) -> str:
         return _ok(task_id=tid, attachment_id=att_id, size=len(data))
 
 
+def _decode_base64_lenient(raw: str) -> bytes:
+    """Decode a model-supplied base64 blob, repairing the padding an LLM gets wrong.
+
+    A model that encodes base64 by hand produces a string whose length is not a
+    multiple of 4, or one whose ``=`` padding sits at an illegal position
+    (``base64.b64decode(..., validate=True)`` then says "Excess data after
+    padding"). The bytes are sometimes still perfectly recoverable — the payload
+    is intact, only the framing is wrong — so refusing it pushes the worker into
+    a workaround: it prints the blob with ``terminal`` and puts thousands of
+    characters into the transcript. That is how a 4 KB deliverable became a
+    context-overflow kill (card t_19f4db46, 2026-11-29).
+
+    Repairs, in order: strip whitespace (models wrap long blobs), drop stray
+    ``=`` and re-pad to a multiple of 4, then decode strictly.
+
+    The repair is only ACCEPTED when the result looks like the file it claims to
+    be: a repaired framing that yields garbage bytes is a corrupted payload, not
+    a framing problem, and storing it would silently ship a broken file. So the
+    decoded bytes must be valid UTF-8 (the common case: markdown, JSON, code,
+    text reports) or carry a recognised binary magic number; otherwise the
+    caller is told the blob is corrupt rather than given a silent failure.
+
+    Raises ``ValueError`` with a human-readable reason when the blob cannot be
+    used at all.
+    """
+    import base64
+    import binascii
+    compact = "".join(str(raw).split())
+    if not compact:
+        raise ValueError("the value is empty")
+    # Only the base64 alphabet; a stray character means this is not base64 at all.
+    body = re.sub(r"=+$", "", compact)
+    if not re.fullmatch(r"[A-Za-z0-9+/]*", body):
+        raise ValueError("it contains characters outside the base64 alphabet")
+    body += "=" * (-len(body) % 4)
+    try:
+        data = base64.b64decode(body, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(str(exc)) from exc
+    if not data:
+        raise ValueError("it decodes to zero bytes")
+    if not _looks_like_intact_payload(data):
+        raise ValueError(
+            "the padding was repaired but the decoded bytes are not a valid file "
+            "(they are not readable text and carry no known file signature), so the "
+            "encoded content itself is wrong, not just its padding"
+        )
+    return data
+
+
+# Magic numbers of the file kinds a worker actually attaches; a payload starting
+# with one of these is binary data that round-tripped correctly.
+_KNOWN_BINARY_SIGNATURES = (
+    b"\x89PNG\r\n\x1a\n",          # PNG
+    b"\xff\xd8\xff",              # JPEG
+    b"GIF87a", b"GIF89a",         # GIF
+    b"%PDF",                      # PDF
+    b"PK\x03\x04",                # zip / docx / xlsx
+    b"\x1f\x8b",                  # gzip
+    b"RIFF",                      # wav / webp
+    b"OggS",                      # ogg
+    b"\x00\x00\x00\x18ftyp",      # mp4
+    b"\x00\x00\x00\x20ftyp",
+)
+
+
+def _looks_like_intact_payload(data: bytes) -> bool:
+    """True when the decoded bytes are readable text or a recognised binary file."""
+    if any(data.startswith(sig) for sig in _KNOWN_BINARY_SIGNATURES):
+        return True
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 @_kanban_handler("kanban_attach")
 def _handle_attach(args: dict, **kw) -> str:
     """Attach an inline (base64) file to a task."""
     tid = _worker_guard("kanban_attach", args)
     filename = _require_text(args, "filename")
     content_b64 = _require_text(args, "content_base64")
-    import base64
-    import binascii
     try:
-        data = base64.b64decode(str(content_b64), validate=True)
-    except (binascii.Error, ValueError) as e:
-        raise _Reject(f"content_base64 is not valid base64: {e}")
+        data = _decode_base64_lenient(content_b64)
+    except ValueError as exc:
+        raise _Reject(
+            "content_base64 is not valid base64: " + str(exc) + ". "
+            "Do NOT work around this by printing the encoded blob through a terminal "
+            "command — the whole payload lands in the transcript and can overflow "
+            "the context window. Use one of these instead: "
+            "(1) list the file's absolute path in the `artifacts` field of "
+            "kanban_complete — the gateway attaches it for you; "
+            "(2) if the file already exists on disk, leave it in the workspace and "
+            "give its path in the completion summary; "
+            "(3) for a URL, use kanban_attach_url."
+        )
     return _store_attachment(args.get("board"), tid, filename, data, args.get("content_type"))
 
 
@@ -1248,8 +1336,30 @@ def _resolve_notify_target() -> Optional[dict[str, Any]]:
         user_id=env("HERMES_SESSION_USER_ID", "") or None,
         user_id_alt=env("HERMES_SESSION_USER_ID_ALT", "") or None,
         notifier_profile=notifier_profile,
-        delivery_mode="notify+wake" if platform != "tui" else None,
+        # Upstream #108913: auto-subscribe used to hard-code the most expensive delivery mode
+        # (`notify+wake`: a passive ping AND a full agent turn) for every non-TUI session. The
+        # schema default is `notify`, and an install that only wants a notification should not be
+        # paying an agent turn for it. `kanban.auto_subscribe_delivery_mode` makes the choice
+        # configurable; the default stays `notify+wake` so an orchestrator that relies on being
+        # woken when a card finishes keeps working unchanged. An invalid value falls back to the
+        # default rather than writing a mode the notifier cannot resolve.
+        delivery_mode=(_auto_subscribe_delivery_mode() if platform != "tui" else None),
         delivery_metadata=delivery_metadata or None)
+
+
+_AUTO_SUBSCRIBE_MODES = ("notify", "notify+wake", "wake")
+
+
+def _auto_subscribe_delivery_mode() -> str:
+    """The delivery mode an auto-subscription uses: ``kanban.auto_subscribe_delivery_mode``,
+    default ``notify+wake`` (the historical behaviour). Anything unrecognised is ignored."""
+    try:
+        mode = cfg_get(load_config(), "kanban", "auto_subscribe_delivery_mode", default="notify+wake")
+    except Exception:
+        return "notify+wake"
+    if isinstance(mode, str) and mode.strip() in _AUTO_SUBSCRIBE_MODES:
+        return mode.strip()
+    return "notify+wake"
 
 
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:

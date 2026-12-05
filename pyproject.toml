@@ -583,7 +583,7 @@ dev = [
   "mcp==2.3.0",
   "httpx2==2.15.1",
   "starlette==1.9.0",
-  "ty==1.1.0",
+  "ty==0.0.89",
   "ruff==0.15.22",
   "setuptools==84.1.0",
 ] # starlette: CVE-2026-48710; setuptools: 84.1.0 (GHSA-xmj3-9gf7-h52w; torch >=2.13 requires setuptools 83+)
@@ -708,14 +708,12 @@ override-dependencies = [
 # check), never on users' machines: PM installs from this vetted lock and drops the
 # cutoff from what it generates (pm/workspace.py::_trust_core_lock), because many
 # package mirrors publish no upload times and uv rejects a file it cannot date
-# (#135589). Exact pins follow the same 3-day rule. The permanent exemption is CA
+# (#135589). Exact pins follow the same 3-day rule. The one exemption is CA
 # trust stores: a release that revokes or distrusts a compromised CA must reach
 # the lock the day it ships, because holding it back keeps the bad root trusted.
-# `ty` is temporarily bounded to a fixed UTC cutoff right after Astral's stable
-# 1.1.0 upload (2026-12-03T11:10:26Z), so no newer `ty` release can bypass the
-# 3-day quarantine; remove once 1.1.0 clears the 3-day window (after 2026-12-06).
+# Only packages whose job is CA trust belong in exclude-newer-package.
 exclude-newer = "3 days"
-exclude-newer-package = { certifi = false, ty = "2026-12-03T12:00:00Z" }
+exclude-newer-package = { certifi = false }
 
 [tool.setuptools]
 # Root single-file modules are derived by setup.py at build time from the
@@ -803,9 +801,16 @@ markers = [
   "real_concurrent_gate: opt out of the autouse stub that disables _detect_concurrent_hermes_instances",
   "real_agent_prewarm: opt out of the autouse stub that disables the tui_gateway deferred agent pre-warm timer",
   "real_retry_backoff: opt out of the tests/agent autouse stub that zeroes jittered_backoff",
+  "real_owner_retarget: opt out of the autouse stub that pins the `hermes update` owning-install retarget seam to 'not redirected'",
+  "real_pm_store_root: opt out of the autouse stub that points PM's store at the test's tmp dir (real marker-file / install-stamp resolution)",
+  "real_machine_home: keep Path.home() intact (a subprocess or stage_runtime needs the real one)",
   "requires_wal: needs the runtime to actually enable SQLite WAL mode (skipped where Hermes falls back to journal_mode=DELETE)",
   "no_isolate: opt out of per-file subprocess isolation (tests share mutable module-level state)",
   "ssh: marks tests requiring a reachable SSH server (skipped in normal CI)",
+  "windows_admin: needs an elevated Windows session (admin rights); skipped by the autouse _skip_windows_admin_tests hook",
+  "design_new: contract test for a capability added by the current design revision (not yet required of every backend)",
+  "quirk: known backend divergence documented against the reference backend only (never gates other backends)",
+  "timeout: per-test wall-clock timeout (enforced only where the optional pytest-timeout plugin is installed; inert otherwise)",
   "platforms(*specs, arch=None, arch_negate=False): run only on hosts matching at least one spec — linux/macos/windows/posix/any, 'not X' negation, optional arch filter",
 ]
 # integration tests take way too long to run in the normal CI environments

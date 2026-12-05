@@ -53,14 +53,20 @@ def _argv_visible(pid: int, marker: str) -> bool:
 
 
 @pytest.fixture()
-def sleeper():
+def sleeper(real_python, real_python_env):
     procs: list[subprocess.Popen] = []
 
     def _spawn(*tail: str) -> subprocess.Popen:
+        # ``real_python``, not sys.executable: on this host sys.executable is a uv launcher stub
+        # that starts the real interpreter as a CHILD. The stub's argv then reads
+        # ``python.exe <script> -m hermes_cli.main serve`` instead of
+        # ``python.exe -m hermes_cli.main serve``, so the token-based subcommand classifier
+        # cannot see ``serve`` and the control-plane shape is lost. See the real_python fixture.
         p = subprocess.Popen(
-            [sys.executable, sleeper_script_path(), *tail],
+            [real_python, sleeper_script_path(), *tail],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=real_python_env,
         )
         procs.append(p)
         assert _wait_until(lambda: _argv_visible(p.pid, SLEEPER_MARKER)), "sleeper argv never visible"
@@ -147,8 +153,13 @@ def test_holder_scan_fallback_respects_token_classifier(sleeper, monkeypatch, tm
     )
     assert "--preserve-cache" in kanban_row[2]
 
+    # Patch the holder scan the product CALLS: _desktop_owns_gateway_lifecycle lives in
+    # update_cmd_windows and calls THAT module's _detect_venv_python_processes. There are
+    # two same-named functions (hermes_cli.main has its own), so patching main's leaves the
+    # product scanning the real machine instead of the rows under test.
     monkeypatch.setattr(
-        "hermes_cli.main._detect_venv_python_processes", lambda: [serve_row, kanban_row]
+        "hermes_cli.update_cmd_windows._detect_venv_python_processes",
+        lambda: [serve_row, kanban_row],
     )
     # serve-shaped holder with a live parent (us) → owns
     assert update_cmd._desktop_owns_gateway_lifecycle() is True
@@ -158,6 +169,6 @@ def test_holder_scan_fallback_respects_token_classifier(sleeper, monkeypatch, tm
     serve_like.wait()
     assert kanban_like.poll() is None
     monkeypatch.setattr(
-        "hermes_cli.main._detect_venv_python_processes", lambda: [kanban_row]
+        "hermes_cli.update_cmd_windows._detect_venv_python_processes", lambda: [kanban_row]
     )
     assert update_cmd._desktop_owns_gateway_lifecycle() is False

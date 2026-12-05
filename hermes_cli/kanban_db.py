@@ -2162,13 +2162,103 @@ def claim_task(
     return claimed
 
 
+_SELF_REVIEW_SKIP_AUTHOR = "dispatcher"
+
+
+def _self_review_handoff(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Implementer that a dispatcher-spawned review would send back to itself.
+
+    Consulted by :func:`claim_review_task` when the dispatcher's auto-spawn loop
+    claims the card (``expect_assignee`` is set, and only that loop passes it),
+    and by the dispatcher's own ``_dispatch_lane_task`` /
+    ``_any_spawnable_review`` pre-gates; operator and CLI claims never consult
+    this guard. Returns the recorded implementer when ALL of these hold, else
+    ``None``:
+
+    * the newest ``review_requested`` event names **no** reviewer,
+    * the handoff recorded a non-blank ``implementer``, and
+    * that implementer is still the card's current assignee.
+
+    An explicitly named reviewer is not this guard's concern: the three
+    production entry points (CLI ``request-review``, the ``kanban_request_review``
+    tool and the dashboard's ``review`` status verb) call
+    :func:`self_review_conflict` first and refuse a reviewer that is the card's
+    implementer, so they never record a self-review handoff at all.
+    :func:`request_review` itself stays the primitive and records whatever
+    reviewer it is given; the ``payload.get("reviewer")`` short-circuit below
+    therefore only fires for a named reviewer that bypassed those entry points
+    -- direct ``request_review`` callers and handoffs recorded before the
+    entry-layer check existed. That short-circuit is a pass-through, not
+    defence in depth: this guard does not examine a named reviewer at all, so a
+    direct ``request_review(reviewer=<implementer>)`` is recorded and spawns
+    the review back onto the implementer's own profile. The bypass is an
+    accepted residual, not a second line of defence; the entry-layer check in
+    :func:`self_review_conflict` is the only thing that refuses a named
+    self-review, which is why those three entry points must keep calling it.
+    """
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    assignee = _row_get(row, "assignee")
+    if not assignee:
+        return None
+    payload = _json_dict(
+        _row_get(_latest_event(conn, task_id, "review_requested"), "payload")
+    )
+    if payload.get("reviewer"):
+        return None
+    implementer = payload.get("implementer")
+    if not isinstance(implementer, str) or not implementer.strip():
+        return None
+    if _canonical_assignee(implementer) != _canonical_assignee(str(assignee)):
+        return None
+    return implementer.strip()
+
+
+def _record_self_review_skip(
+    conn: sqlite3.Connection, task_id: str, implementer: str,
+) -> None:
+    """One ``skipped_self_review`` event + comment per handoff — not a failure.
+
+    Mirrors ``skipped_nonspawnable``: the condition never expires on its own,
+    so the diagnostic is written once instead of once per dispatch tick. The
+    caller must already hold a write txn.
+    """
+    last = conn.execute(
+        "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if last is not None and _row_get(last, "kind") == "skipped_self_review":
+        return
+    _append_event(
+        conn, task_id, "skipped_self_review",
+        {"assignee": implementer, "implementer": implementer, "reviewer": None},
+    )
+    _insert_comment(
+        conn, task_id, _SELF_REVIEW_SKIP_AUTHOR,
+        f"review handoff names no reviewer, so the review would run as "
+        f"`{implementer}` — the profile that implemented this card. The "
+        f"dispatcher does not spawn that self-review. Name an independent "
+        f"reviewer (`hermes kanban assign <id> <profile>`, or reopen and "
+        f"`hermes kanban request-review <id> --reviewer <profile>`) to "
+        f"release the card; it stays in `review` meanwhile.",
+        int(time.time()),
+    )
+
+
 def claim_review_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
 ) -> Optional[Task]:
     """Atomic ``review -> running`` (None when lost). Parents are re-checked
     (one may have reopened meanwhile) and a NEW run tracks the reviewer
-    separately from the implementer."""
+    separately from the implementer.
+
+    ``expect_assignee`` is passed only by the dispatcher's auto-spawn loop, so
+    the self-review guard rides on that path alone: when the handoff named no
+    reviewer and the implementer still owns the card, the claim is refused
+    (one ``skipped_self_review`` event, no failure counter) and the card stays
+    in ``review`` until a reviewer is named. An operator or CLI claim (no
+    ``expect_assignee``) keeps its historical semantics.
+    """
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
@@ -2184,6 +2274,11 @@ def claim_review_task(
                     {"reason": "parent_reopened", "source_status": "review"},
                 )
             return None
+        if expect_assignee is not None:
+            implementer = _self_review_handoff(conn, task_id)
+            if implementer is not None:
+                _record_self_review_skip(conn, task_id, implementer)
+                return None
         run_id = _claim_and_open_run(
             conn, task_id, "review", lock, expires, now, event_extra={"source_status": "review"},
             expect_assignee=expect_assignee)
@@ -3279,23 +3374,9 @@ def request_review(
                         "malformed); pass reviewer= explicitly",
                     )
             reviewer = _canonical_assignee(reviewer)
-            # The actor is the run that did the work. ``assignee`` is the actor
-            # only while a worker holds the card; on a never-claimed card it is
-            # whoever the operator assigned -- possibly the reviewer itself,
-            # which is what ``kanban create --assignee <reviewer>`` followed by
-            # ``request-review`` produces. Recording the reviewer as its own
-            # implementer is worse than recording nothing: request_changes()
-            # routes on this field, and it already refuses a handoff that
-            # carries no implementer provenance.
-            implementer = None
-            if trow["current_run_id"] is not None:
-                arow = conn.execute(
-                    "SELECT profile FROM task_runs WHERE id = ?",
-                    (trow["current_run_id"],),
-                ).fetchone()
-                implementer = arow["profile"] if arow else None
-            if implementer is None and trow["assignee"] != reviewer:
-                implementer = trow["assignee"]
+            # Single source of truth with self_review_conflict(), which gates the
+            # production entry points on the same value.
+            implementer = _review_implementer(conn, trow, reviewer)
             assignee_sql = ", assignee = ?" if reviewer is not None else ""
             run_guard = "" if expected_run_id is None else " AND current_run_id = ?"
             params: tuple[Any, ...] = (
@@ -3342,6 +3423,135 @@ def request_review(
             _discard_staged_copies(staged_copies, staged_copies[0].parent)
         raise
     return _ret(True)
+
+
+def _work_actor(
+    conn: sqlite3.Connection, trow: sqlite3.Row,
+) -> Optional[str]:
+    """Profile whose run did the work on this card, or ``None`` when no run is attached.
+
+    ``None`` covers a never-claimed card, a reopened one, and one whose claim was
+    released. ``assignee`` is NOT a substitute: on a never-claimed card it is
+    whoever the operator pre-assigned, which may be the reviewer it expects to
+    hand the card to, and it may never have worked on the card at all.
+    """
+    run_id = trow["current_run_id"]
+    if run_id is None:
+        return None
+    arow = conn.execute(
+        "SELECT profile FROM task_runs WHERE id = ?", (run_id,),
+    ).fetchone()
+    profile = arow["profile"] if arow else None
+    return profile if isinstance(profile, str) and profile.strip() else None
+
+
+def _review_implementer(
+    conn: sqlite3.Connection, trow: sqlite3.Row, reviewer: Optional[str],
+) -> Optional[str]:
+    """Profile this review handoff records as the implementer on its payload.
+
+    The actor is the run that did the work. ``assignee`` is the actor only on a
+    card no run has touched yet: there it is whoever the operator assigned --
+    possibly the reviewer itself, which is what ``kanban create --assignee
+    <reviewer>`` followed by ``request-review`` produces. Recording the reviewer
+    as its own implementer is worse than recording nothing: ``request_changes()``
+    routes on this field, and it already refuses a handoff that carries no
+    implementer provenance.
+
+    Single source of truth: ``request_review`` records this on the
+    ``review_requested`` payload, and it agrees with the run actor
+    (:func:`_work_actor`) whenever a run exists -- the only case where "who did
+    the work" is a fact rather than a guess.
+
+    Deliberately NOT the same definition as :func:`self_review_conflict` uses
+    on an untouched card: the predicate judges independence on the run actor
+    (``None`` there means "nobody has done the work yet"), while this fallback
+    keeps the holder so ``request_changes()`` still has somewhere to route a
+    card that was never claimed. A payload ``implementer`` equal to the holder
+    of an untouched card is therefore expected, not a bug -- entry-layer
+    independence is decided before this value is ever written.
+    """
+    implementer = _work_actor(conn, trow)
+    if implementer is None and trow["assignee"] != reviewer:
+        implementer = trow["assignee"]
+    return implementer
+
+
+def self_review_conflict(
+    conn: sqlite3.Connection, task_id: str, reviewer: Optional[str] = None,
+) -> Optional[str]:
+    """Why ``reviewer`` may not review ``task_id``, or ``None`` when independent.
+
+    Called by the three production entry points -- CLI ``request-review``, the
+    ``kanban_request_review`` tool and the dashboard's ``review`` status verb --
+    *before* :func:`request_review`, so a card can never be handed back to a
+    profile that already holds it (upstream #158801 / #159432). ``request_review``
+    stays the primitive: internal callers legitimately construct other shapes.
+
+    Three handoffs are refused, each with a human-readable reason:
+
+    * a named ``reviewer`` that is the run actor -- the profile that did the work;
+    * a named ``reviewer`` that is the current assignee on a card no run has
+      touched. ``request_review`` would then reassign the card to itself, i.e.
+      the review never leaves the profile that is expected to do the work. This
+      is the dashboard's main path: drag to ``review`` without changing the
+      assignee;
+    * no reviewer at all on a first review. With no ``changes_requested``
+      provenance to carry over, ``request_review`` leaves ``assignee`` alone and
+      the card lands in ``review`` still owned by the profile that would have to
+      review it -- the null-reviewer self-route of #158801.
+
+    The reason never asserts that the assignee implemented the card unless a run
+    actually recorded that profile doing so. A re-review whose provenance is
+    present and malformed is left to ``request_review`` (it refuses that itself).
+    """
+    trow = conn.execute(
+        "SELECT assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if trow is None:
+        return None  # request_review owns the "task not found" wording
+    holder = trow["assignee"]
+    actor = _work_actor(conn, trow)
+    hint = f"`request-review {task_id} --reviewer <profile>`"
+    if reviewer is None:
+        prior = _prior_reviewer(conn, task_id)
+        if prior is False:
+            return None
+        if prior is None:
+            if actor:
+                return (
+                    f"{actor} did the work on {task_id} and no reviewer was named: "
+                    f"request_review would leave the card assigned to {actor}, so it "
+                    f"would review its own work. Name an independent reviewer "
+                    f"explicitly ({hint})."
+                )
+            if holder:
+                return (
+                    f"{task_id} is still assigned to {holder} and no reviewer was "
+                    f"named: request_review would leave the card on {holder}, which "
+                    f"is the self-review this check exists to stop. Name an "
+                    f"independent reviewer explicitly ({hint})."
+                )
+            return (
+                f"{task_id} has no reviewer and nobody assigned: the handoff would "
+                f"park the card in review with no assignee to dispatch. Name a "
+                f"reviewer explicitly ({hint})."
+            )
+        reviewer = prior
+    reviewer = _canonical_assignee(reviewer)
+    if actor and _canonical_assignee(actor) == reviewer:
+        return (
+            f"{actor} did the work on {task_id}, so it cannot review it. "
+            f"Name a different reviewer ({hint})."
+        )
+    if holder and not actor and _canonical_assignee(holder) == reviewer:
+        return (
+            f"{task_id} is still assigned to {holder} and no other profile has "
+            f"worked on it, so naming {holder} as its reviewer would keep the card "
+            f"on the profile that is meant to do the work. Assign an independent "
+            f"reviewer ({hint})."
+        )
+    return None
 
 
 def _prior_reviewer(conn: sqlite3.Connection, task_id: str):
@@ -3947,7 +4157,7 @@ def task_age(task: Task) -> dict:
     return {
         "created_age_seconds": now - _c if _c is not None else None,
         "started_age_seconds": now - _s if _s is not None else None,
-        "time_to_complete_seconds": (_co - _base) if (_co is not None and (_base := _s if _s is not None else _c) is not None) else None,
+        "time_to_complete_seconds": _co - (_s or _c) if _co is not None else None,
     }
 
 

@@ -120,7 +120,15 @@ def _index_held_dicts(holder: StoreHolder, compacted_messages: list[dict[str, An
         if isinstance(row_id, int) and not isinstance(row_id, bool) and row_id > 0:
             # Authoritative only while the stored identity still matches (a stale stamp names another row).
             by_row.setdefault(row_id, (index, identity, uid))
-        elif uid is not None:
+        if uid is not None:
+            # Index by uid EVEN when the dict names a row. A row address is only authoritative while the
+            # stored identity still matches; once the row was archived and re-persisted with a fresh id,
+            # the address names an archived row and the held copy can no longer be matched to the live
+            # row by it. The uid survives that rewrite, so recording it here lets the held copy claim the
+            # row it names — and the compaction stores the message ONCE instead of cloning it
+            # ("cloning it too stores the message twice, with a fresh id and timestamp each", #137197).
+            # Reproduced on this machine: with `elif` a held row was stored three times (the original,
+            # the rewrite, and the clone) and the display painted the message twice.
             by_uid.setdefault(uid, []).append((index, identity))
     return by_row, by_uid
 
@@ -445,7 +453,7 @@ def _proved_coverage(
         # repair (gateway timestamps), and a later row can equal the merged text. So the run is
         # resolved first, and a stamped dict that names none is still durable, never an unpersisted turn.
         run = _merged_user_run(holder, conn, session_id, message, watermark)
-        if run is None or (message.get(MERGED_DURABLE_ROWS) and not run):
+        if message.get(MERGED_DURABLE_ROWS) and not run:
             return None
         matches = [] if run else _matching_active_ids(holder, conn, session_id, message)
         if len(matches) > 1 or (

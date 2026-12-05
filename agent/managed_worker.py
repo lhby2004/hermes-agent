@@ -301,8 +301,8 @@ class WorkerControls:
 
     def approval(self, data):
         from approval.gate import ack_gateway_approval
-        fields = {'request_id', 'command', 'description', 'allow_session', 'allow_permanent', 'smart_denied', 'edit'}
-        self.channel.send('approval', data={k: v for k, v in data.items() if k in fields})
+        from agent.frame_contract import APPROVAL, approval_payload
+        self.channel.send(APPROVAL, data=approval_payload(data))
         ack_gateway_approval(self.route, data['request_id'])
 
     def clarify(self, questions):
@@ -328,6 +328,7 @@ class WorkerControls:
 
     def _ask(self, question, choices, multi_select):
         import uuid
+        from agent.frame_contract import CLARIFY, clarify_payload
         from approval.clarify_gateway import get_clarify_timeout
         timeout = get_clarify_timeout()  # the frozen worker config; <= 0 is unlimited, as on every surface
         prompt_id = uuid.uuid4().hex
@@ -337,8 +338,7 @@ class WorkerControls:
                 return _INTERRUPTED
             self.clarifications[prompt_id] = state
         try:
-            self.channel.send('clarify', prompt_id=prompt_id, question=question,
-                              choices=list(choices or []), multi_select=bool(multi_select))
+            self.channel.send(CLARIFY, **clarify_payload(prompt_id, question, choices, multi_select))
             state['event'].wait(timeout if timeout > 0 else None)
             return state['answer']
         finally:
@@ -365,8 +365,8 @@ def discover_profile_mcp(policy):
     """The owner's MCP registry never crosses into this fresh interpreter; connect the profile's
     configured servers here, filtered to the frozen toolset selection, before tool discovery snapshots
     agent.tools. Safe mode keeps its deliberate no-MCP policy (discover_mcp_tools returns [])."""
-    from tools.mcp.auth import suppress_interactive_oauth
-    from tools.mcp.manager import discover_mcp_tools
+    from tools.mcp.oauth import suppress_interactive_oauth
+    from tools.mcp.discovery import discover_mcp_tools
     with suppress_interactive_oauth():
         discover_mcp_tools(allowed_mcp_names=list(policy.toolsets))
 
@@ -501,6 +501,14 @@ def execute(frame, channel, controls_in=None):
                 raise ValueError('managed_finish_timeout')
             store.finish()
             channel.send('finished')
+    except Exception as exc:
+        # Report where it broke. The owner settles a failed turn only when it already saw this
+        # worker's 'ready' frame; a failure before that (agent construction: config or bootstrap)
+        # is booked 'unknown' with the detail in the profile log, as upstream 4bbbb90f classes it.
+        # Only a report that could not be sent at all keeps the old exit path (main()'s bare error
+        # frame, fenced by the owner).
+        if not _report_failure(frame, channel, controls, store, exc):
+            raise
     finally:
         turn_done.set()
         unregister_gateway_notify(frame['route'])
@@ -533,6 +541,118 @@ def hello():
     from hermes_cli.process_identity import worker_birth
     me = psutil.Process()
     return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
+
+
+# ------------------------------------------------------------------------------------------------
+# Failure accounting (t_5866754b): a worker that dies must say where, and settle as a FAILED turn.
+# ------------------------------------------------------------------------------------------------
+FAILURE_TRACE_CHARS = 4000    # traceback tail carried to the owner and to the card
+FAILURE_MESSAGE_CHARS = 400   # one-line exception message carried to the owner and to the card
+FINISH_ACK_SECONDS = 30       # the accepted path's ack budget, reused by the failure path
+# The step is read off the traceback instead of tracked by hand: every path into this failure is
+# an exception, and the innermost frame names the file, line and function that actually broke —
+# no call site can forget to label itself (a hand-kept label is how 'it failed' stays a mystery).
+
+
+def _scrub(text, secrets):
+    """Drop this worker's own key/secret, then the generic token patterns, before the text travels."""
+    from agent.redact import redact_sensitive_text
+    for value in secrets:
+        if value:
+            text = text.replace(value, '[redacted]')
+    return redact_sensitive_text(text)
+
+
+def _failure_detail(frame, exc):
+    """``{'phase','exc_type','exc_msg','traceback'}``: what broke, where, redacted and bounded.
+
+    Four runs of t_d69f3a4b died with zero model calls and an empty ``worker_result.last_output``,
+    so nothing on disk named the step that broke; the frame and the card now carry it.
+    """
+    import traceback
+    secrets = [str(frame.get(key)) for key in ('api_key', 'launch_key') if frame.get(key)]
+    trace = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    frames = traceback.extract_tb(exc.__traceback__)
+    where = f'{Path(frames[-1].filename).name}:{frames[-1].lineno} in {frames[-1].name}' if frames else 'unknown'
+    return {'phase': where, 'exc_type': type(exc).__name__,
+            'exc_msg': _scrub(str(exc), secrets)[:FAILURE_MESSAGE_CHARS],
+            'traceback': _scrub(trace, secrets)[-FAILURE_TRACE_CHARS:]}
+
+
+def _failure_text(detail):
+    """The one line the card, the owner's warning and the crash diagnostic all share."""
+    return re.sub(r'\s+', ' ', 'managed worker failed in {phase}: {exc_type}: {exc_msg}'.format(**detail)).strip()
+
+
+def _record_board_failure(frame, exc, text):
+    """Book the attempt on its card: the exit code the failure deserves, plus the reason.
+
+    ``turn_exit_code`` maps a quota wall to 75 (the dispatcher requeues that without charging a
+    failure) and a credential refusal to 78 (terminal provider: no retry heals it), else 1.
+    ``record_start_failure`` writes the same event but leaves ``last_output`` empty, and that field
+    is what ``kanban_worker_client._exit_code`` prints into the worker log every crash diagnostic
+    quotes — so the reason travels here instead.
+    """
+    context = json.loads(frame['policy'].get('kanban_json') or 'null')
+    if not context:
+        return
+    from gateway.session_kanban import _record_worker_result
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+    code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+    _record_worker_result(context, code, kb.redact_review_value(text)[-500:])
+
+
+def _report_failure(frame, channel, controls, store, exc):
+    """Say WHERE this worker died: a detail frame, then the accepted path's FAILED result frame.
+
+    The owner decides what the two frames mean, from whether this worker said ``ready`` first:
+    after ``ready`` a turn ran, so the failed result settles the attempt terminal (one result, a
+    chargeable failure with a reason) instead of ``unknown`` — the reading that spent t_d69f3a4b's
+    whole retry budget on four silent deaths (runs 101-107, all with ``api_call_count = 0``).
+    Before ``ready`` the agent was never constructed and no turn ran: that stays a loss, which the
+    owner books as ``unknown`` while still logging the detail below. Either way the frames carry
+    the step that broke. Settlement also retires this worker's execution
+    (``_retire_admission_workers``), so no live row is left behind even if ``store.finish`` fails.
+    Any doubt here returns False: main()'s error frame keeps the owner's old, fenced path.
+    """
+    detail = _failure_detail(frame, exc)
+    text = _failure_text(detail)
+    # The owner logs this frame's traceback into the profile's agent.log before it waits for the
+    # result below: the card keeps 500 chars, the log keeps the whole tail, and this process never
+    # opens a profile log itself (the owner's stderr drain is DEVNULL when the profile home is
+    # relative, so stderr is not a witness either).
+    try:
+        channel.send('error', reason='managed_worker_failed', **detail)
+    except Exception:
+        logger.exception('managed worker: could not send its failure detail')
+    try:
+        _record_board_failure(frame, exc, text)
+    except Exception:  # a board write must never decide this process's exit path
+        logger.exception('managed worker: could not book its failure on the card')
+    from agent.turn_failure_copy import stamp_failure
+    result = {'provider': None, 'model': None, 'final_response': '', 'failed': True,
+              'completed': False, 'interrupted': False, 'api_calls': 0, 'error': text}
+    # A dead local worker is Hermes-side, not a provider verdict: ``host_error`` is on
+    # SITE_FAILURE_CODES and error_surface maps it to the gateway layer, so Desktop never offers
+    # "Switch provider" for a crash that changing models cannot fix. (A made-up code fell back to
+    # the provider layer and did exactly that.)
+    stamp_failure(result, 'host_error', False)
+    try:
+        channel.send('result', result=result_frame(result))
+    except Exception:
+        logger.exception('managed worker: could not report its failure to the owner')
+        return False
+    try:
+        if controls.finish.wait(FINISH_ACK_SECONDS):
+            with contextlib.suppress(Exception):
+                store.finish()  # settlement retires the execution too; this closes the session row
+            channel.send('finished')
+    except Exception:
+        logger.exception('managed worker: failure report was not acknowledged')
+    # Either way the result frame already spoke: an error frame after it reads as a protocol
+    # violation and would land the admission back in 'unknown'.
+    return True
 
 
 def _claim_stdin_control():

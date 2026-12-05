@@ -101,7 +101,7 @@ def test_configured_max_in_progress_parsing(monkeypatch):
     ]
     for config, expected in cases:
         monkeypatch.setattr(
-            cfgmod, "load_config_readonly", lambda c=config: c
+            cfgmod, "load_config", lambda c=config: c
         )
         assert kbd.configured_max_in_progress() == expected, config
 

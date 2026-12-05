@@ -2,6 +2,7 @@
 with intrinsic ``_DB_PERSISTED_MARKER`` dedup, ephemeral-scaffolding filtering, explicit
 trajectory export."""
 import hashlib
+import json
 
 import logging
 import re
@@ -263,7 +264,6 @@ def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any
                         replacement[DB_ROW_SNAPSHOT] = snapshot
                 written = result.rewritten
             else:
-                assert callable(rewrite)
                 written = rewrite(session_id, rows, **lease)
     except (PruneRowUnresolved, TurnLeaseLost) as exc:  # another writer owns the row or turn
         logger.info("Tool-result rewrite not persisted; the stored row keeps the full body: %s", exc)
@@ -402,6 +402,94 @@ def _db_flush_adopt_compression_tip(agent) -> bool:
     return True
 
 
+def _divert_batch_jsonl(agent, batch_rows: list[dict[str, Any]]) -> None:
+    """Keep a batch the store refused on disk beside the store instead of dropping it.
+
+    Called on every fail-closed flush path: the transcript rows are the worker's whole output,
+    so "could not confirm the write" must never also mean "no copy exists".
+    """
+    from agent.agent_init_session import agent_interface
+    from session_rescue import divert_session_transcript_jsonl
+
+    rows = [{k: v for k, v in r.items() if k not in REPAIR_BOOKKEEPING_FIELDS} for r in batch_rows]
+    rows = [r for r in rows if r]
+    if not rows:
+        return
+    try:
+        store = agent_interface(agent)
+        sessions_dir = store.scope.profile_dir / "sessions"
+        path = divert_session_transcript_jsonl(getattr(agent, "session_id", "") or "", rows,
+                                              sessions_dir=sessions_dir, durable=True)
+        if path is not None:
+            logger.warning("Transcript batch kept beside the store after a failed flush: %s", path)
+    except Exception:
+        logger.warning("JSONL divert failed for %s", getattr(agent, "session_id", None), exc_info=True)
+
+
+def _is_receipt_timeout(e: Exception) -> bool:
+    """The owner did not answer the persist receipt in time: outcome unknown, not a write failure."""
+    try:
+        from agent.runtime_session_store import is_receipt_timeout as _is
+        return _is(e)
+    except Exception:
+        return isinstance(e, TimeoutError) or "worker_receipt_timeout" in str(e).lower()
+
+
+def _flush_usage_tolerant(agent, store) -> None:
+    """Drain queued token deltas without letting usage accounting end the turn.
+
+    ``flush_token_counts`` raising ``WorkerPersistenceError`` is what actually killed the turn in
+    the 2026-11-29 incidents: the transcript flush had already returned, and one unconfirmed
+    receipt on the *usage* row took the whole persistence step down.
+    """
+    try:
+        usage = getattr(store, "usage", None)
+        if usage is not None and callable(getattr(usage, "flush_usage", None)):
+            usage.flush_usage()
+        elif callable(getattr(store, "flush_token_counts", None)):
+            store.flush_token_counts()
+    except Exception as exc:
+        logger.warning("Token-count flush failed (transcript unaffected): %s: %s", type(exc).__name__, exc)
+        try:
+            agent._last_usage_flush_error = f"{type(exc).__name__}: {exc}"
+        except Exception:
+            pass
+
+
+def _mirror_batch_for_kill_safety(agent, batch_rows: list[dict[str, Any]]) -> None:
+    """Mirror a worker's flushed batch to a JSONL side-store before the owner RPC.
+
+    A managed worker's transcript lives only in the owner's process, so a worker killed mid-turn
+    (hard kill, OOM, wedge) used to lose everything it had already produced. The mirror is bounded,
+    per-process deduplicated and best-effort; the owner's store stays canonical.
+    """
+    try:
+        from agent.runtime_session_store import is_worker_process
+        if not batch_rows or not is_worker_process():
+            return
+        from agent.agent_init_session import agent_interface
+        from session_rescue import divert_session_transcript_jsonl
+
+        rows = [{k: v for k, v in r.items() if k not in REPAIR_BOOKKEEPING_FIELDS} for r in batch_rows]
+        seen = getattr(agent, "_mirror_written_hashes", None)
+        if seen is None:
+            seen = agent._mirror_written_hashes = set()
+        fresh = []
+        for row in rows:
+            key = hashlib.sha1(json.dumps(row, sort_keys=True, default=str).encode("utf-8", "replace")).hexdigest()
+            if key not in seen:
+                seen.add(key)
+                fresh.append(row)
+        if not fresh:
+            return
+        store = agent_interface(agent)
+        divert_session_transcript_jsonl(
+            getattr(agent, "session_id", "") or "", fresh,
+            sessions_dir=store.scope.profile_dir / "sessions", durable=True)
+    except Exception:
+        logger.debug("Transcript mirror failed for %s", getattr(agent, "session_id", None), exc_info=True)
+
+
 def _db_flush_session_row_gone(agent, session_id: Optional[str]) -> bool:
     """True only when ``session_id``'s row is confirmed absent; a failed lookup is not proof."""
     from agent.agent_init_session import agent_interface
@@ -429,6 +517,17 @@ def _db_flush_failed(agent, e: Exception, batch_rows: list[dict[str, Any]], adop
     from session_rescue import divert_session_transcript_jsonl
     from storage_errors import classify_persistence_error
     agent._last_persistence_error_cause = classify_persistence_error(e)
+    if _is_receipt_timeout(e):
+        # The owner simply did not answer in time: the worker journal is sequence-keyed, so one
+        # replay resolves the same receipt (never a second write). Fail-closing here is what
+        # destroyed two full turns' worth of work; the worst case now is a duplicate side-file.
+        agent._last_persistence_error_cause = "worker_receipt_timeout"
+        if adoption_budget > 0:
+            logger.warning("Session DB flush hit an unconfirmed owner receipt for %s; replaying the batch once",
+                           getattr(agent, "session_id", None))
+            return "receipt_retry"
+        _divert_batch_jsonl(agent, batch_rows)
+        return None
     if agent._last_persistence_error_cause == "session_row_missing":
         # The session row was removed under this live agent (`hermes sessions delete`, the Desktop/web
         # delete, bulk prune, a profile-repair move, an in-place store rebuild — none visible to the
@@ -469,21 +568,15 @@ def _db_flush_failed(agent, e: Exception, batch_rows: list[dict[str, Any]], adop
         return "healed"
     if isinstance(e, (StoreReplaced, StoreQuarantined)):
         # A replaced/quarantined handle will not take this batch again — keep it on disk, beside its store.
-        try:
-            # The CAS digest / adopted row are local repair bookkeeping, not transcript payload.
-            divert_session_transcript_jsonl(getattr(agent, "session_id", "") or "",
-                                            [{k: v for k, v in r.items() if k not in REPAIR_BOOKKEEPING_FIELDS}
-                                             for r in batch_rows],
-                                            sessions_dir=agent_interface(agent).scope.profile_dir / "sessions")
-        except Exception:
-            logger.warning("JSONL divert failed after state.db %s for %s",
-                           agent._last_persistence_error_cause, getattr(agent, "session_id", None), exc_info=True)
+        _divert_batch_jsonl(agent, batch_rows)
     if isinstance(e, CompressionClosed):
         # Compression race: another path rotated this session mid-write. Retry exactly once on the live tip; a
         # second closed-parent write fails closed.
         if adoption_budget > 0 and _db_flush_adopt_compression_tip(agent):
             return "adopted"
         agent._compression_adoption_failed = True  # lets the turn explanation name rotation, not full-disk advice
+    # Nothing else here can succeed: keep the batch on disk instead of returning with it dropped.
+    _divert_batch_jsonl(agent, batch_rows)
     logger.warning("Session DB append_message failed: %s", e)
     return None
 
@@ -528,10 +621,8 @@ class SessionPersistenceMixin:
             self._session_messages = messages
             self._flush_messages_to_session_db(messages, conversation_history)
             # Drain async token-accounting deltas at every persist point; cheap no-op when nothing queued.
-            if (store := agent_interface(self)) is not None:
-                store.usage.flush_usage()
-            elif self._session_db is not None:
-                self._session_db.flush_token_counts()
+            # Never fatal: usage accounting must not end a turn whose transcript already landed.
+            _flush_usage_tolerant(self, agent_interface(self) or self._session_db)
             note_turn_persisted(self)
 
     def _drop_trailing_empty_response_scaffolding(self, messages: list[dict]) -> None:
@@ -578,6 +669,9 @@ class SessionPersistenceMixin:
             # getattr: object.__new__ test agents flush without running AIAgent init.
             replay = getattr(self, "_session_row_replay_pending", None) == self.session_id
             batch_rows, batch_msgs = _db_flush_collect(self, messages, conversation_history, replay)
+            # A managed worker's only durable home for this batch is the owner's process: mirror it
+            # here so a hard kill mid-RPC still leaves the finished work readable.
+            _mirror_batch_for_kill_safety(self, batch_rows)
             _db_flush_write(self, batch_rows, batch_msgs, messages)
             self._session_row_replay_pending = None
             # Markers are now the sole truth; reset the one-shot seed so no id() outlives this flush.

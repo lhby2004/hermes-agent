@@ -598,9 +598,12 @@ def _source_update_channel(args=None, *, channel=None, branch_explicit=False) ->
     if transient is not None:
         from hermes_cli.release_channels import validate_name
         return validate_name(transient)
-    from hermes_cli.update_channel import read_channel_config, resolve_update_channel
+    from hermes_cli.update_channel import resolve_update_channel
 
-    return resolve_update_channel(read_channel_config(), _m().PROJECT_ROOT)
+    from hermes_cli.config import get_config_path, require_readable_config_before_write
+
+    config = require_readable_config_before_write(get_config_path())
+    return resolve_update_channel(config, _m().PROJECT_ROOT)
 
 
 def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False, channel=None):
@@ -642,10 +645,9 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False, ch
 
     selected_channel = _source_update_channel(channel=channel, branch_explicit=branch_explicit)
     if not branch_explicit:
-        resolved_branch = _check.channel_compare_branch(selected_channel, git_cmd, root)
-        if resolved_branch is None:
+        branch = _check.channel_compare_branch(selected_channel, git_cmd, root)
+        if branch is None:
             return
-        branch = resolved_branch
 
     # Installer checkouts are shallow (`git clone --depth 1`). A plain fetch would unshallow
     # the repo (the exact cost the shallow clone avoided) and rev-list would then report a
@@ -1777,7 +1779,14 @@ def _apply_pulled_update(
 def _pause_gateways_for_update(opts):
     """Windows pauses here (venv locks); Linux/macOS only arm a pause the commit point performs."""
     try:
-        return _m()._pause_windows_gateways_for_update() or _posix_pause.arm_pause(
+        # ``--force`` must reach the Windows branch as well. On POSIX it travels inside arm_pause(),
+        # but this ``or`` short-circuits on Windows (the pause returns a token), so before this the
+        # flag was accepted by the parser, described in --help, and silently did nothing on Windows:
+        # the gateway still drained to idle while the caller waited out the full drain budget.
+        # Called WITHOUT the kwarg when force is off so existing zero-argument monkeypatches (tests
+        # that patch this function as ``lambda: None``) keep working unchanged.
+        pause_windows = _m()._pause_windows_gateways_for_update
+        return (pause_windows(force=True) if opts.force else pause_windows()) or _posix_pause.arm_pause(
             no_gateway_restart=opts.no_gateway_restart, force=opts.force)
     except RuntimeError:  # update_cmd_windows._abort_on_error / ServicePauseFailed: nothing moved
         _record_stop("gateway_pause_failed")

@@ -241,6 +241,9 @@ def test_kanban_request_review_corrupting_metadata_stays_structured(worker_env, 
     response = json.loads(kt._handle_request_review({
         "summary": "ready for review",
         "metadata": {"headers": secret, "safe": "keep"},
+        # Independent reviewer: P2-f refuses the null-reviewer self-route this
+        # call used to exercise by accident (it only tests metadata redaction).
+        "reviewer": "default",
     }))
     assert "error" not in response, response
     conn = connect()

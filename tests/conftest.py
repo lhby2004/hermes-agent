@@ -12,6 +12,16 @@ Hermetic-test invariants enforced here (see AGENTS.md for rationale):
 3. **Deterministic runtime.** TZ=UTC, LANG=C.UTF-8, PYTHONHASHSEED=0.
 4. **No HERMES_SESSION_* inheritance** — the agent's current gateway
    session must not leak into tests.
+5. **No owner retarget.** ``hermes update`` redirects itself to the install
+   that owns the running venv when ``PROJECT_ROOT`` is not that install. The
+   suite points ``PROJECT_ROOT`` at a tempdir, so on any machine whose tests
+   run on an install's in-tree venv every ``cmd_update`` re-execs and exits 2
+   before the test can observe anything; CI's non-venv interpreter never
+   reaches the check. The seam is pinned to "not redirected" for the suite
+   (``_neutralize_owner_retarget``) so the verdict is about the code, not
+   about where the suite happens to run. A test that is ABOUT the retarget
+   opts back in with ``@pytest.mark.real_owner_retarget``; the same shape
+   applies to the PM store stub (``@pytest.mark.real_pm_store_root``).
 
 These invariants make the local test run match CI closely. Gaps that
 remain (CPU count, worker count) are addressed by the canonical
@@ -25,7 +35,6 @@ import ipaddress
 import os
 import shutil
 import socket
-import socketserver
 import sqlite3
 import sys
 import tempfile
@@ -51,9 +60,8 @@ sys.meta_path.insert(0, _CompatFinder(_COMPAT_MOVES, strict=True))
 # CI checkout resolves to; tests of version resolution call _reset_version_info_cache().
 from hermes_cli import version_info as _version_info
 
-_SEEDED_VERSION_INFO = _version_info.VersionInfo(
+_version_info._cached_version_info = _version_info.VersionInfo(
     "unknown", "git.0000000", None, "0" * 40, "main", "git")
-_version_info._cached_version_info = _SEEDED_VERSION_INFO
 
 
 # ── Sandbox HERMES_HOME before ANY test module is imported ──────────────────
@@ -133,11 +141,9 @@ from hermes_constants import SCRATCH_DIR_MARKER_ENV, SCRATCH_TMP_ENV_VARS
 import hermes_constants
 
 # The hourly scratch prune runs in a detached child process. An import-time boot hook during
-# collection must not start one: mark every scratch root as pruned by this process. Tests that
-# reload hermes_constants reset that gate, so the per-test fixture below stubs the spawn itself.
-from tests._fixtures.pooled_state_reset import EVERY_SCRATCH_ROOT_PRUNED
-
-hermes_constants._scratch_pruned_roots = EVERY_SCRATCH_ROOT_PRUNED
+# collection must not start one: mark this process's once-per-process prune done. Tests that
+# reload hermes_constants reset that flag, so the per-test fixture below stubs the spawn itself.
+hermes_constants._scratch_pruned_once = True
 
 _HERMES_EXPORTED_TMP = os.environ.get(SCRATCH_DIR_MARKER_ENV, "")
 if _HERMES_EXPORTED_TMP:
@@ -273,45 +279,8 @@ from tests._fixtures.live_system_guard import (
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
     _live_system_guard,
 )
-from tests._fixtures.fake_clock import fake_clock  # fixture registers here
-from tests._fixtures.fake_llm import _module_fake_llm, fake_llm  # fixture registers here
-from tests._fixtures.hermes_home import hermes_home  # fixture registers here
 from tests._fixtures.model_peer import model_peer  # fixture registers here
 from tests._fixtures.platform_gating import _platforms_gate_reason, _reject_contradictory_platform_marks
-from tests._fixtures.pooled_hooks import (
-    flush_pooled_report,
-    maybe_shuffle_items,
-    record_collected_items,
-    record_collectreport,
-    record_logreport,
-)
-from tests._fixtures.pooled_state_reset import (
-    capture_initial_singletons_before_test,
-    install_importorskip_stub_guard,
-    register_seeded_version_info,
-    reset_test_state_after_teardown,
-)
-
-register_seeded_version_info(_SEEDED_VERSION_INFO)
-install_importorskip_stub_guard()
-
-
-@pytest.hookimpl(hookwrapper=True, trylast=True)
-def pytest_runtest_teardown(item, nextitem):
-    yield
-    reset_test_state_after_teardown(item, nextitem)
-
-
-def pytest_runtest_logreport(report):
-    record_logreport(report)
-
-
-def pytest_collectreport(report):
-    record_collectreport(report)
-
-
-def pytest_sessionfinish(session, exitstatus):
-    flush_pooled_report()
 
 
 @pytest.fixture(autouse=True)
@@ -490,11 +459,91 @@ def _isolate_hermes_home(_hermetic_environment):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_pm_store_root(request, tmp_path, monkeypatch):
+    """Point PM's store at the test's own directory.
+
+    PM resolves its store from the TREE THAT IS RUNNING, in two places that must both be
+    redirected: ``pm.paths.store_root()`` and ``pm.environments.store_root(project_root)``.
+    The latter looks for ``manifest.json`` beside the checkout (a sealed-payload marker) and
+    then for an ``install-stamp.json``. The checkout's parent is the real Hermes home, so the
+    lookup reaches for ``%LOCALAPPDATA%/hermes/manifest.json`` — a file that may or may not
+    exist.
+
+    The lookup is a READ, and ``tests/home_io_guard.py`` refuses any I/O against the real home
+    whether or not the file exists. So on a machine that IS an install, every code path that
+    asks PM where its store is fails on the guard rather than on the thing under test — and
+    only because a marker file happens to be absent. Upstream avoids this per test file by
+    patching ``pm.paths.store_root`` (see tests/hermes_cli/test_cmd_update.py and others); this
+    makes it suite-wide so a test does not pass on one machine and fail on another.
+
+    ``pm.environments.store_root`` takes the project root as an argument, so it is replaced
+    with a function of the same shape rather than a zero-argument one.
+
+    A test that needs a specific store patches these in its own body, which runs after this
+    fixture. A test that needs the REAL resolution (the marker-file / install-stamp lookup
+    this redirects away from) opts out with ``@pytest.mark.real_pm_store_root`` instead of
+    re-patching four attributes by hand.
+    """
+    if request.node.get_closest_marker("real_pm_store_root") is not None:
+        return
+    from pm import environments as pm_environments
+    from pm import paths as pm_paths
+
+    store = tmp_path / "pm-store"
+    store.mkdir(exist_ok=True)
+    monkeypatch.setattr(pm_paths, "store_root", lambda: store)
+    monkeypatch.setattr(
+        pm_environments, "store_root", lambda project_root, **kwargs: store
+    )
+    # ``_payload_manifest`` is the reader that reaches into the real home, and several call
+    # sites use it directly (``payload_venv`` / ``payload_store`` / the payload checks), not
+    # only through ``store_root``. Redirecting only the two store_root entry points leaves
+    # those paths still reading ``%LOCALAPPDATA%/hermes/manifest.json``. Return None = "this
+    # tree is not a sealed payload", which is what a plain checkout is.
+    monkeypatch.setattr(pm_environments, "_payload_manifest", lambda root: None)
+    # A module that did ``from pm.environments import store_root`` at IMPORT time holds its own
+    # binding, so patching pm.environments.store_root does not reach it. hermes_cli._launchers
+    # is one: it binds at module level, and the Windows launcher refresh reads
+    # <store>/facts.json — a file under the REAL home on a machine that is an install. The
+    # refresh then records a "launch_files" follow-up instead of succeeding, and the update
+    # receipt carries a step the test never expected.
+    from hermes_cli import _launchers
+
+    monkeypatch.setattr(_launchers, "store_root", lambda *a, **k: store)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_owner_retarget(request, monkeypatch):
+    """Keep ``hermes update`` from re-execing into the install that owns this venv.
+
+    ``retarget_to_owning_install`` exists for a real failure mode: an in-tree venv that
+    imports another checkout's code. It decides that from the LAYOUT — ``sys.prefix`` names a
+    ``venv`` inside a checkout that is not ``project_root`` — and every test points
+    ``PROJECT_ROOT`` at a tempdir. So on a machine whose tests run on the install's own venv,
+    every ``cmd_update`` re-execs the owner's updater and exits 2 before the test sees
+    anything: 60-odd tests fail that way here, while CI (a non-venv interpreter, where
+    ``sys.prefix == sys.base_prefix``) never reaches the check at all.
+
+    The layout is a property of where the suite runs, not of the code under test, so it is
+    pinned to "not redirected" for the suite. ``main.cmd_update`` imports the function inside
+    the call, so patching the module attribute is what takes effect. A test that needs the
+    real seam re-patches it in its own body (which runs after this fixture), or opts out with
+    ``@pytest.mark.real_owner_retarget`` when it wants the function the production code
+    imports — never a copy of it.
+    """
+    if request.node.get_closest_marker("real_owner_retarget") is not None:
+        return
+    from hermes_cli import update_owning_install
+
+    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda project_root: None)
+
+
+@pytest.fixture(autouse=True)
 def _reset_foreground_exit_fence():
     """A test that drives a hard-exit path raises the one-way foreground-spawn fence; lower it after."""
     yield
-    if (fg := sys.modules.get("terminal_backends.environment_foreground")) is not None:
-        fg._exit_fenced = False
+    if (base := sys.modules.get("terminal_backends.environment")) is not None:
+        base._exit_fenced = False
 
 
 @pytest.fixture(autouse=True)
@@ -868,7 +917,7 @@ def _teardown_tui_server_sessions(mod) -> None:
 def _reset_tui_gateway_server_state():
     mod = sys.modules.get(_TUI_SERVER_MODULE)
     snapshot = None
-    if mod is not None and hasattr(mod, "_methods") and hasattr(mod, "_cfg_cache"):
+    if mod is not None:
         snapshot = {
             "methods": dict(mod._methods),
             "cfg": (mod._cfg_cache, mod._cfg_sig, mod._cfg_path),
@@ -885,7 +934,7 @@ def _reset_tui_gateway_server_state():
     # This finalizer can run before the test's own monkeypatch undo, so a
     # global may still be replaced with a non-dict test double — skip those
     # (monkeypatch restores the real, pre-test object afterwards anyway).
-    sessions = getattr(mod, "_sessions", None)
+    sessions = mod._sessions
     if isinstance(sessions, dict):
         _teardown_tui_server_sessions(mod)
     for name in (
@@ -902,27 +951,24 @@ def _reset_tui_gateway_server_state():
     # later test's session claim a stale event, or spend the cap and refuse its
     # own park.
     park = sys.modules.get("tui_gateway.notification_park")
-    if park is not None and callable(getattr(park, "clear", None)):
+    if park is not None:
         park.clear()
 
     if snapshot is not None:
-        methods = getattr(mod, "_methods", None)
-        if isinstance(methods, dict):
-            methods.clear()
-            methods.update(snapshot["methods"])
-        if hasattr(mod, "_cfg_cache"):
-            mod._cfg_cache, mod._cfg_sig, mod._cfg_path = snapshot["cfg"]
-        if hasattr(mod, "_db"):
-            mod._db, mod._db_error = snapshot["db"]
-        if hasattr(mod, "_real_stdout"):
-            mod._real_stdout = snapshot["real_stdout"]
+        mod._methods.clear()
+        mod._methods.update(snapshot["methods"])
+        mod._cfg_cache, mod._cfg_sig, mod._cfg_path = snapshot["cfg"]
+        mod._db, mod._db_error = snapshot["db"]
+        mod._real_stdout = snapshot["real_stdout"]
     else:
         # First imported during this test — reset to import-time defaults
         # for the globals we could not snapshot (``_methods`` is left to
         # the importing file's fixture, see block comment above).
-        for attr in ("_cfg_cache", "_cfg_sig", "_cfg_path", "_db", "_db_error"):
-            if hasattr(mod, attr):
-                setattr(mod, attr, None)
+        mod._cfg_cache = None
+        mod._cfg_sig = None
+        mod._cfg_path = None
+        mod._db = None
+        mod._db_error = None
 
     # A leaked context-local Hermes home override redirects every later
     # ``get_hermes_home()`` call (active-session registry, config paths)
@@ -1204,9 +1250,7 @@ def _processes_with_hermes_home_under(roots) -> list[int]:
             continue
         try:
             home = proc.environ().get("HERMES_HOME")
-        # SystemError: psutil's macOS C extension can fail sysctl(KERN_PROCARGS2) without raising
-        # its own AccessDenied ("proc_environ returned a result with an exception set").
-        except (psutil.Error, OSError, SystemError):
+        except (psutil.Error, OSError):
             continue
         if not home:
             continue
@@ -1281,25 +1325,27 @@ def pytest_unconfigure(config):
     _remove_relocated_basetemp(config)
 
 
-def _stop_in_process_servers_fast():
-    """Make ``serve_forever()`` poll every 50 ms instead of 0.5 s in the test process.
+def _windows_is_admin() -> bool:
+    """True when this process can open the Windows service control manager.
 
-    ``BaseServer.shutdown()`` blocks until ``serve_forever`` next checks its stop flag, and the
-    stdlib default checks every 0.5 s, so each fake HTTP server a test tears down idled up to
-    half a second (~440 test files, ~550-600 s summed per CI run). 50 ms keeps nearly all of
-    that saving with a fifth of the 10 ms poll's wakeups per idle server thread. Explicit
-    ``poll_interval=`` arguments still win; product servers in this process that rely on the
-    default (the a2a adapter) stop faster too. Forked children inherit 50 ms; a fresh
-    interpreter keeps 0.5 s unless it runs this hook (``python -c`` helpers don't).
+    ``OpenSCManager`` needs elevation. A test that creates or inspects a real SCM service
+    fails with "Access denied" (error 5) in an unelevated session, and that failure says
+    nothing about the code under test — the request never reached it.
     """
-    socketserver.BaseServer.serve_forever.__defaults__ = (0.05,)
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
 
 
 @pytest.hookimpl(trylast=True)  # after _pytest.tmpdir has built config._tmp_path_factory
 def pytest_configure(config):
     """Register markers used by hermetic conftest."""
     _relocate_basetemp_outside_operator_home(config)
-    _stop_in_process_servers_fast()
     config.addinivalue_line(
         "markers",
         f"{_LIVE_SYSTEM_GUARD_BYPASS_MARK}: bypass the live-system guard "
@@ -1308,6 +1354,10 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers", "allow_real_home_io: explicitly bypass the test-only home I/O guard."
+    )
+    config.addinivalue_line(
+        "markers",
+        "windows_admin: needs an elevated Windows session (service control manager access).",
     )
     config.addinivalue_line(
         "markers", "real_release_channels: keep the real R2 channel reader (no local source-branch stub)."
@@ -1425,7 +1475,6 @@ def pytest_runtest_call(item):
 
 
 def pytest_runtest_setup(item):
-    capture_initial_singletons_before_test()
     if item.get_closest_marker("require_symlinks"):
         if not _check_symlink_support():
             pytest.skip(
@@ -1457,8 +1506,6 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.skip(reason=reason))
 
     if _wal_is_usable():
-        maybe_shuffle_items(items)
-        record_collected_items(items)
         return
 
     reason = (
@@ -1469,8 +1516,6 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.get_closest_marker(_REQUIRES_WAL_MARK) is not None:
             item.add_marker(skip_marker)
-    maybe_shuffle_items(items)
-    record_collected_items(items)
 
 
 @pytest.fixture(autouse=True)
@@ -1782,3 +1827,70 @@ def real_bash() -> str:
             if candidate.exists():
                 return str(candidate)
     return found or "bash"
+
+
+@pytest.fixture
+def real_python() -> str:
+    """The interpreter that runs this test suite, with NO launcher stub in front of it.
+
+    On this host ``venv/Scripts/python.exe`` is a uv launcher (45 KB): it starts the real
+    interpreter as a CHILD and exits, so a process started through it has TWO pids — the
+    stub's (``Popen.pid``) and the interpreter's (``os.getpid()`` inside the child). Any test
+    that hands a child's ``Popen.pid`` to the child as its identity (a planned-stop marker
+    naming that pid, a service name, a pid file) then names the wrong process: the marker is
+    written for the stub, the consumer inside the child checks its own pid, finds no match,
+    and the stop is never consumed.
+
+    Linux has no such stub: ``python`` IS the interpreter, so ``Popen.pid == os.getpid()``
+    always holds and upstream's tests pass. This fixture returns the interpreter that
+    ``sys.base_prefix`` points at, which is the one that has no stub in front of it, so the
+    same invariant holds here.
+
+    The base interpreter does NOT carry the venv's site-packages, so a child started with it
+    must find them another way: add the venv's ``Lib/site-packages`` to the child's
+    PYTHONPATH (see ``real_python_env``). The project's own modules come from the repo, which
+    the test fixtures already put on PYTHONPATH.
+
+    Keep ``sys.executable`` for children that do NOT need their own pid to be the process
+    identity — there the stub costs nothing.
+    """
+    if sys.platform != "win32":
+        return sys.executable
+    candidate = Path(sys.base_prefix) / ("python.exe" if os.name == "nt" else "python")
+    if candidate.exists():
+        return str(candidate)
+    return sys.executable
+
+
+@pytest.fixture
+def real_python_env(real_python) -> dict:
+    """The environment for a child started with ``real_python``: the venv's site-packages on
+    PYTHONPATH, so the child imports the same third-party packages the test session has.
+
+    The base interpreter behind the uv launcher stub does not have them.
+    """
+    env = dict(os.environ)
+    if sys.platform == "win32" and real_python != sys.executable:
+        site_packages = Path(sys.prefix) / "Lib" / "site-packages"
+        if site_packages.is_dir():
+            existing = env.get("PYTHONPATH", "")
+            parts = [str(site_packages)] + ([existing] if existing else [])
+            env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
+@pytest.fixture(autouse=True)
+def _skip_windows_admin_tests(request):
+    """Skip a test marked ``windows_admin`` when the session is not elevated.
+
+    Those tests drive the Windows service control manager (create a service, read its state,
+    delete it). ``OpenSCManager`` needs elevation; in an unelevated session it fails with
+    "Access denied" (error 5) before the code under test ever runs, so the failure says
+    nothing about the code. Upstream has no marker for this — the SCM tests simply fail on
+    a normal desktop session.
+    """
+    if request.node.get_closest_marker("windows_admin") is None:
+        return
+    if _windows_is_admin():
+        return
+    pytest.skip("needs an elevated Windows session (service control manager access)")

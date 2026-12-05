@@ -28,6 +28,21 @@ def waits_like_local(base_url: Any, provider: Any) -> bool:
     return _is_external_process_provider(str(provider or "")) or (bool(base_url) and is_local_endpoint(str(base_url)))
 
 
+def is_llamacpp_endpoint(base_url: Any, provider: Any) -> bool:
+    """True when this endpoint is a llama.cpp server: the ``llamacpp`` alias, or the managed
+    llama.cpp runtime's own URL reached under the ``custom`` provider name.
+
+    The provider NAME alone cannot answer it: the same managed server shows up as
+    ``provider=llamacpp`` on one agent and ``provider=custom`` on another (the alias resolves
+    to a ``custom`` runtime), and both name the same base URL. The alias set and the managed
+    endpoint's own URL are the two facts that survive that normalisation. Offline: the
+    managed-endpoint check reads the runtime state file, never the network.
+    """
+    from hermes_cli.local_runtime.capabilities import is_managed_provider
+
+    return bool(is_managed_provider(str(provider or ""), str(base_url or "")))
+
+
 def implicit_non_stream_stale_timeout(agent: Any, uses_implicit_default: bool) -> float | None:
     """The buffered-call stall budget when the cloud formula does not apply, else None.
 

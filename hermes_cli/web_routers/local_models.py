@@ -399,7 +399,14 @@ def _assign_default(job: dict[str, Any], model_id: str) -> None:
 
 # ── downloads: ranged parallel streams ───────────────────────
 def _hf_url(repo: str, path: str, revision: str = "main") -> str:
-    return f"https://huggingface.co/{repo}/resolve/{revision}/{path}"
+    """The URL every model byte is fetched from.
+
+    The host is resolved per call from ``HERMES_HF_ENDPOINT`` (see
+    ``hf_browse._hf_base`` for why ``HF_ENDPOINT`` is not used here). The default
+    stays the official host, so an install with no override is unchanged; a mirror
+    is opted into explicitly.
+    """
+    return f"{hf_browse._hf_base()}/{repo}/resolve/{revision}/{path}"
 
 
 def _model_id_for(gguf: Path) -> str:

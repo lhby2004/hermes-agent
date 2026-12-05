@@ -394,7 +394,7 @@ def _canonical_tool_name(function_name: str) -> str:
     """Map legacy tool-name aliases BEFORE agent-loop dispatch."""
     from tools.calls import _LEGACY_TOOL_ALIASES as _lta
 
-    return mapped if isinstance(mapped := _lta.get(function_name), str) else function_name
+    return _lta.get(function_name, function_name)
 
 
 def _unwrap_tool_search_call(
@@ -760,7 +760,7 @@ def _dispatch_authorized_once(
     _advance_start_order(lambda: _begin_tool_execution(agent, ref, display_index))
     from tools.context import bound_tool_progress
     from tools.connectors.data_use import collect_data_use
-    from tools.mcp.elicitation import bound_form_asker
+    from tools.mcp.elicitation_form import bound_form_asker  # MCP elicitation asks on this turn's clarify surface
     with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_data_use() as data_use, \
             bound_form_asker(getattr(agent, "clarify_callback", None)):
         try:
@@ -977,9 +977,15 @@ def _run_sequential_tool_execution_middleware(
     deadline = time.monotonic() + timeout_s if timeout_s is not None else None
     started = time.monotonic()
     abandoned = False
+    # Recorded for the board: a worker that dies under a stuck tool used to leave no trace of
+    # which tool it was or how long it had been running.
+    from agent.tool_call_diagnostics import note_tool_end, note_tool_start
+    _diag_session = getattr(agent, "session_id", None)
+    note_tool_start(function_name, session_id=_diag_session)
     try:
         state, result = _poll_sequential_future(agent, future, function_name, deadline, started, authorization_gate)
         if state == "done":
+            note_tool_end(function_name, status="ok", duration=time.monotonic() - started, session_id=_diag_session)
             return result
         if state == "interrupted":
             # interrupt() already fanned out to tracked tids, but this worker may have
@@ -998,10 +1004,14 @@ def _run_sequential_tool_execution_middleware(
                 duration_ms=int((time.monotonic() - started) * 1000), status="cancelled",
                 error_type="tool_interrupted", error_message=f"Tool execution cancelled: {interrupt_reason}",
             )
+            note_tool_end(function_name, status="cancelled", duration=time.monotonic() - started,
+                          error=interrupt_reason, session_id=_diag_session)
         else:
             assert timeout_s is not None  # only reachable when a deadline exists
             message = f"Error executing tool '{function_name}': timed out after {timeout_s:.1f}s"
             logger.warning("sequential tool %s timed out after %.1fs", function_name, timeout_s)
+            note_tool_end(function_name, status="timeout", duration=time.monotonic() - started,
+                          error=message, session_id=_diag_session)
             result_cls, outcome = _ToolTimeoutResult, dict(
                 duration_ms=int(timeout_s * 1000), status="timeout", error_type="tool_timeout", error_message=message,
             )

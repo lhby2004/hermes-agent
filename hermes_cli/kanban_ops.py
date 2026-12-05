@@ -59,27 +59,48 @@ def _cmd_tail(args: argparse.Namespace) -> int:
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
     # Honour kanban.default_assignee, kanban.max_in_progress,
-    # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
-    # semantics as the gateway dispatch path.
+    # kanban.max_in_progress_per_profile, kanban.provider_concurrency and
+    # kanban.max_spawn with the same
+    # values as the gateway dispatch path: the gateway parses caps with that
+    # SAME shared rule (_cap_int delegates to
+    # kanban_db_dispatch._positive_int), so no second copy of the table can
+    # drift. What still differs is what happens when the config cannot be
+    # read: the gateway tick refuses to dispatch (fail CLOSED), while this
+    # one-shot CLI resolves the caps as "unset" (a one-shot has no last-good
+    # cap to keep — the P2-d parity test pins that reading). Upstream #120651,
+    # card t_c5f03772.
     try:
         from hermes_cli.config import load_config
         _cfg = load_config()
         _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
         default_assignee = (_kanban_cfg.get("default_assignee") or "").strip() or None
-        max_in_progress_per_profile = kbd._positive_int(
-            _kanban_cfg.get("max_in_progress_per_profile"), None
-        )
-        # Memory-derived default when unset — same fallback the gateway applies.
-        max_in_progress = kbd.resolve_max_in_progress(
-            kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
-        )
+        # Caps resolve through the shared dispatch-cap reader, the same VALUE
+        # rule the dashboard nudge uses, so the CLI and the dashboard cannot
+        # drift on the numbers: explicit value wins, unset max_in_progress
+        # falls back to the memory-derived default. The TRUST rule differs by
+        # design — this one-shot CLI resolves an unreadable config as "unset"
+        # (it has no last-good cap to keep), the dashboard nudge refuses with
+        # 503, and the gateway tick keeps its last-good caps and keeps ticking
+        # (fail CLOSED). The gateway tick parses caps with that same shared
+        # value rule (_cap_int delegates to kanban_db_dispatch._positive_int).
+        max_in_progress, max_in_progress_per_profile = kbd.configured_dispatch_caps()
         # CLI --max is the more explicit signal, so it wins over kanban.max_spawn.
+        # The configured value comes from the shared reader, which keeps an integer
+        # 0 — the documented PAUSE — while every other junk value resolves to
+        # "unset" exactly as on the gateway. Before, this line read the config
+        # with the >= 1 floor, so a configured ``max_spawn: 0`` resolved to
+        # "uncapped" and this one-shot started workers on a paused board; the
+        # P2-d parity test pinned that reading as "flagged, needs approval".
         cli_max = getattr(args, "max", None)
-        max_spawn = (
-            cli_max if cli_max is not None else kbd._positive_int(_kanban_cfg.get("max_spawn"), None)
-        )
+        max_spawn = cli_max if cli_max is not None else kbd.configured_max_spawn()
+        # Per-provider concurrency budget (#123654): raw mapping, normalized per
+        # tick in dispatch_once. Non-mapping values are "unset" (fail open).
+        provider_concurrency = _kanban_cfg.get("provider_concurrency")
+        if not isinstance(provider_concurrency, dict):
+            provider_concurrency = None
     except Exception:
         default_assignee = max_in_progress_per_profile = max_in_progress = None
+        provider_concurrency = None
         max_spawn = getattr(args, "max", None)
     with kbc.connect_closing() as conn:
         res = kbd.dispatch_once(
@@ -90,6 +111,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            provider_concurrency=provider_concurrency,
         )
     if getattr(args, "json", False):
         _print_json({
@@ -101,9 +123,14 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             ],
             "skipped_unassigned": res.skipped_unassigned,
             "skipped_nonspawnable": res.skipped_nonspawnable,
+            "skipped_self_review": res.skipped_self_review,
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
+            ],
+            "skipped_provider_capped": [
+                {"task_id": tid, "provider": provider, "used": used, "budget": budget}
+                for (tid, provider, used, budget) in res.skipped_provider_capped
             ],
             "auto_assigned_default": res.auto_assigned_default,
             "respawn_guarded": [
@@ -141,10 +168,21 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"Skipped (unassigned): {', '.join(res.skipped_unassigned)}")
     for tid, who, current in res.skipped_per_profile_capped:
         print(f"Deferred ({who} at per-profile cap, {current} running): {tid}")
+    for tid, provider, used, budget in res.skipped_provider_capped:
+        print(f"Deferred (provider_budget[{provider}]={used}/{budget}): {tid}")
     if res.skipped_nonspawnable:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
+        )
+    if res.skipped_self_review:
+        # Same wording contract as kanban_db._record_self_review_skip: not a
+        # failure, the condition never expires on its own, and only a human
+        # naming an independent reviewer releases the card.
+        print(
+            f"Skipped (self-review handoff — name an independent reviewer; "
+            f"not a failure, does not expire on its own): "
+            f"{', '.join(res.skipped_self_review)}"
         )
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")

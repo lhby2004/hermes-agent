@@ -161,6 +161,7 @@ def _sc(*args: str) -> subprocess.CompletedProcess:
 
 
 @pytest.mark.parametrize("gateway", ["absent", "ready"])
+@pytest.mark.windows_admin
 def test_a_running_service_owes_its_gateway_until_that_gateway_is_ready(tmp_path, monkeypatch, service_wrapper, gateway):
     from hermes_cli import update_cmd_windows as w
 
@@ -211,6 +212,7 @@ print(json.dumps({"seconds": time.monotonic() - started,
 """
 
 
+@pytest.mark.windows_admin
 def test_a_launch_recovering_an_unready_service_keeps_the_debt_without_stalling(tmp_path, monkeypatch, service_wrapper):
     """Two CLI launches in a row recover an orphaned pause whose SCM service runs but whose gateway
     never comes up: the debt stays owed, and neither launch waits out the update's full readiness budget."""

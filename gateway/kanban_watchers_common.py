@@ -49,27 +49,27 @@ def _board_slugs(kb: Any) -> list:
 def _cap_int(raw: Any) -> Optional[int]:
     """Parse one ``kanban.*`` concurrency cap: a positive int, else None (unset, invalid or < 1).
 
-    Silent so the dispatcher's per-tick re-read cannot log every tick;
-    :func:`_positive_int_setting` adds the one-time boot log lines.
+    One parser for every entry point: this delegates to
+    ``hermes_cli.kanban_db_dispatch._positive_int``, the reader the CLI
+    (``hermes kanban dispatch``, ``kanban.max_spawn``) and the dashboard's
+    ``configured_dispatch_caps`` already use, instead of keeping a second copy
+    of the rule here (upstream #120651, card t_c5f03772). The shared rule is
+    ``int(raw)`` with a ``>= 1`` floor, so ``int(True) == 1`` — a bool is a cap
+    of 1 here exactly as it is on the CLI — and ``False``, ``"1.9"``,
+    ``"many"``, ``0`` and ``-3`` fail the floor and return ``None`` here
+    exactly as on the CLI (the gateway's boot path decides separately whether
+    a *present* key that fails the floor may be treated as unset).
+
+    Silent so the dispatcher's per-tick re-read cannot log every tick; the
+    dispatcher's boot path (:func:`_cap_at_boot`) logs once and turns an
+    explicitly-present but unparsable value into an ``_UntrustedCap`` marker
+    instead of "unset", so the gateway cannot dispatch unlimited on a typo.
     """
-    if raw is None:
-        return None
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if value >= 1 else None
+    from hermes_cli.kanban_db_dispatch import _positive_int
 
-
-def _positive_int_setting(kanban_cfg: dict, key: str) -> Optional[int]:
-    """Parse an optional ``kanban.<key>`` int cap at boot, logging the outcome once."""
-    raw = kanban_cfg.get(key)
-    value = _cap_int(raw)
-    if raw is not None and value is None:
-        logger.warning("kanban dispatcher: invalid kanban.%s=%r (must be an integer >= 1); ignoring", key, raw)
-    elif value is not None:
-        logger.info("kanban dispatcher: %s=%d", key, value)
-    return value
+    # ``None`` is the "no cap" sentinel ``_positive_int`` returns for junk; its
+    # annotation says ``int`` because every other caller passes a real floor.
+    return _positive_int(raw, None)  # type: ignore
 
 
 def _resolve_auto_decompose_settings(load_config: Callable[[], Any]) -> tuple[bool, int]:
