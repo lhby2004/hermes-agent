@@ -9,6 +9,7 @@ staleness bounce, preset generation from the real GGUF header, fit policy, place
 from __future__ import annotations
 
 import json
+import os
 import logging
 import re
 import time
@@ -19,6 +20,31 @@ from dataclasses import dataclass, replace
 logger = logging.getLogger(__name__)
 
 _HF = "https://huggingface.co"
+
+
+def _hf_base() -> str:
+    """The Hugging Face host this install's own code talks to.
+
+    ``HERMES_HF_ENDPOINT`` overrides it. ``HF_ENDPOINT`` is deliberately NOT read
+    here: that variable belongs to ``huggingface_hub`` (``ENDPOINT = os.getenv(...)``),
+    so it governs that library's callers and nothing else — reading it here would
+    make "the mirror is configured" look like "this path uses the mirror" when the
+    two are independent. The host is resolved per call so a value that arrives
+    after import still applies.
+    """
+    override = os.environ.get("HERMES_HF_ENDPOINT", "").strip()
+    return override.rstrip("/") if override else _HF
+
+
+# Rough-fit fill-in for pre-download pricing: a mid-size model's 64K-floor KV plus runtime
+# overhead. Deliberately round — the verdict bands are coarse, not window grants.
+_ROUGH_KV_AND_OVERHEAD = 4 << 30
+
+# Tiny TTL cache: the pane fires a search per keystroke pause and re-opens repos the user flips
+# between. Process-local, size-capped; upstream truth changes slowly at this granularity.
+_CACHE: dict[str, tuple[float, object]] = {}
+_CACHE_TTL_S = 300
+_CACHE_MAX = 128
 _TIMEOUT_S = 15
 # Rough-fit fill-in for pre-download pricing: a mid-size model's 64K-floor KV plus runtime
 # overhead. Deliberately round — the verdict bands are coarse, not window grants.
@@ -73,7 +99,7 @@ def search_models(query: str, limit: int = 20) -> list[HFModelHit]:
     """Full-text search over HF models that ship GGUF files, most downloaded first (the closest
     public signal to 'trending')."""
     q = urllib.parse.quote(query.strip())
-    url = (f"{_HF}/api/models?search={q}&filter=gguf&sort=downloads"
+    url = (f"{_hf_base()}/api/models?search={q}&filter=gguf&sort=downloads"
            f"&direction=-1&limit={max(1, min(int(limit), 50))}")
     return [HFModelHit(repo=str(m.get("id", "")),
                        downloads=int(m.get("downloads") or 0),
@@ -90,7 +116,7 @@ def _quant_label(filename: str) -> str:
 
 def list_repo_tree(repo: str) -> list[dict]:
     """Every file in a repo's main branch, as the HF tree API lists it."""
-    files = _get_json(f"{_HF}/api/models/{urllib.parse.quote(repo)}/tree/main?recursive=true")
+    files = _get_json(f"{_hf_base()}/api/models/{urllib.parse.quote(repo)}/tree/main?recursive=true")
     return [f for f in files if isinstance(f, dict)] if isinstance(files, list) else []
 
 

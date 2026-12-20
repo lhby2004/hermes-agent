@@ -1176,3 +1176,93 @@ def lock_and_sync(
         (root / "uv.lock").write_bytes(seed_lock.read_bytes())
         environment.sync(root, extras=extras, frozen=False,
                          upgrade=[requirement.replace("==", "<=", 1) for requirement in upgrade])
+
+def sync_sources(project_root: Path, *, source: Path | None = None,
+                 plugin_dirs: list[Path] | Mapping[Path, Path] | None = None) -> Path:
+    """Refresh the committed generation's code snapshot from *source*; keep its lock.
+
+    ``hermes update`` moves the checkout, but a code-only change leaves the venv
+    stamp current, so the sync is a no-op and the committed workspace snapshot
+    keeps running the old code (NousResearch#122425). This re-snapshots the core
+    inputs (and the current member set) over the committed generation, then
+    re-syncs its environment frozen: the dependency graph never re-resolves.
+
+    Returns the refreshed workspace root. Anything without a committed
+    generation is an InstallError naming ``hermes pm install``; a refreshed
+    snapshot the preserved lock no longer fits restores the previous snapshot
+    and names the same remedy.
+    """
+    import uuid
+
+    from pm.environments import install_state_dir, runtime_facts_path, venv_python
+    from pm.lock import Facts
+
+    project = Path(project_root).resolve()
+    source = project if source is None else Path(source).resolve()
+    # venv_is_current resolves the same record through the legacy store facts
+    # when the per-install facts are absent; without this fallback a
+    # legacy-only install reads current while the refresh below finds nothing.
+    fact = (Facts(runtime_facts_path(project)).get("venv")
+            or Facts(paths.facts_path()).get("venv") or {})
+    if not all(isinstance(fact.get(key), str) and fact[key] for key in ("environment", "resolved_lock")):
+        raise InstallError("venv", "no dependency environment is committed for this install",
+                           "run `hermes pm install`")
+    recorded = Path(fact["resolved_lock"]).resolve()
+    environment_path = Path(fact["environment"]).resolve()
+    generations = install_state_dir(project) / "environments"
+    workspace = recorded.parent
+    if (workspace.name != "workspace" or workspace.parent.parent.resolve() != generations.resolve()
+            or recorded != workspace / "uv.lock" or not recorded.is_file()):
+        raise InstallError("venv", "recorded dependency lock is missing", "run `hermes pm install`")
+    if not (workspace / "pyproject.toml").is_file():
+        raise InstallError("venv", f"recorded workspace is missing: {workspace}",
+                           "run `hermes pm install`")
+    if environment_path.parent != workspace.parent or not (environment_path / "pyvenv.cfg").is_file():
+        raise InstallError("venv", "committed dependency environment is missing",
+                           "run `hermes pm install`")
+    if plugin_dirs is None:
+        plugin_dirs = enabled_member_dirs()
+
+    generation = workspace.parent
+    saved_lock = recorded.read_bytes()
+    # A killed refresh must not pile up staging dirs; only this run's names are live.
+    for leftover in (*generation.glob("workspace.refresh-*"), *generation.glob("workspace.superseded-*")):
+        shutil.rmtree(leftover, ignore_errors=True)
+    staged = generation / f"workspace.refresh-{uuid.uuid4().hex}"
+    backup = generation / f"workspace.superseded-{uuid.uuid4().hex}"
+    recorded_extras = fact.get("extras")
+    extras = list(recorded_extras) if isinstance(recorded_extras, list) else []
+    _generate_pyproject(plugin_dirs, staged, source=source, python=venv_python(environment_path),
+                       extras=extras)
+    (staged / "uv.lock").write_bytes(saved_lock)
+    # Sibling generations keep external relative paths at the same depth, so
+    # stage beside the workspace and swap: the live path never changes depth.
+    os.replace(workspace, backup)
+    try:
+        os.replace(staged, workspace)
+    except BaseException:
+        os.replace(backup, workspace)
+        raise
+    try:
+        from pm.environment import managed_environment  # noqa: TID251
+        from pm.native_build import source_build_environment
+
+        environment = managed_environment(environment_path, env=source_build_environment(source),
+                                          explicit=True)
+        environment.sync(workspace, extras=extras, frozen=True)
+        # The lock argument is what tells `check` which incompatibilities the
+        # lock's own overrides explain (pm.pip_check): a package installed at an
+        # overridden version still declares the original requirement, so
+        # `uv pip check` reports it and only the lock can vouch for it.
+        environment.check(workspace / "uv.lock")
+    except BaseException as exc:
+        rejected = generation / f"workspace.superseded-{uuid.uuid4().hex}"
+        os.replace(workspace, rejected)
+        os.replace(backup, workspace)
+        shutil.rmtree(rejected, ignore_errors=True)
+        if isinstance(exc, InstallError):
+            raise
+        raise InstallError("venv", f"workspace refresh failed: {exc}",
+                           "run `hermes pm install` to re-resolve") from exc
+    shutil.rmtree(backup, ignore_errors=True)
+    return workspace
