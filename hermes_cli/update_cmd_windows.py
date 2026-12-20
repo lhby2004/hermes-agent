@@ -1052,6 +1052,16 @@ def _stop_windows_gateways(running_pids, profile_processes, service_gateway_pids
     survivors = _m()._wait_for_windows_update_gateway_exit(mapped_pids, timeout=drain_timeout)
     # Tree-kill survivors, unmapped gateways, and pre-request launchers; one already gone raises
     # ProcessLookupError, one whose birth differs (or was never read) is refused, and both are skipped.
+    # Refuse FIRST when this updater is itself a descendant of one of the gateways it is about to
+    # tree-kill: ``taskkill /T /F`` kills the whole tree, so the updater and every child it has
+    # running (the ``uv venv`` that stages the PM runtime) die with the gateway. The symptom is
+    # silent -- the killed child exits 0xC0000142 with no stderr, so the update reports
+    # "venv: uv venv failed: " with an empty message and no hint about the cause.
+    if _refuse_gateway_ancestor_tree_kill(
+            sorted(set(survivors).union(unmapped_pids).union(launcher_pids)), gateway_mode=False):
+        raise RuntimeError(
+            "Refusing to tree-kill a gateway this updater runs inside. "
+            "Run `hermes update` from a separate terminal, or use /update from the chat.")
     force_killed = []
     for pid in sorted(set(survivors).union(unmapped_pids).union(launcher_pids)):
         with suppress(ProcessLookupError, PermissionError, OSError):

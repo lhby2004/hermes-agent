@@ -49,6 +49,18 @@ _INTERPRETER_PREFIXES = tuple({
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
 
+# The sealed-payload manifest beside the checkout (``<checkout>/../manifest.json``).
+# ``pm/environments.py::_payload_manifest`` probes it to decide whether the resolved
+# root IS a payload. On a default install the checkout lives INSIDE the home
+# (``INSTALL_DIR=$HERMES_HOME/hermes-agent``), so that probe lands on
+# ``<home>/manifest.json`` - one file beside the checkout, one level above the
+# directory the allow-list above already exempts, and not Hermes state. Without
+# this, every test that reaches ``pm.environments.base_venv`` fails on a default
+# install layout; CI never sees it because its checkout sits outside the home.
+_PAYLOAD_MANIFEST_FILES = frozenset({
+    _normcase(os.fspath(Path(__file__).resolve().parent.parent.parent / "manifest.json")),
+})
+
 
 def _within(path: str, prefix: str) -> bool:
     """``Path(path).is_relative_to(prefix)`` for two normalized, case-folded absolute strings."""
@@ -93,6 +105,11 @@ class HomeIOGuard:
                     raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
                 candidate = os.path.join(os.fspath(parent), candidate)
             absolute = _normcase(os.path.abspath(candidate))
+            # The payload manifest beside the checkout (see _PAYLOAD_MANIFEST_FILES):
+            # one file the payload probe may READ even on a default install layout.
+            # A write stays refused - it is still Hermes state.
+            if not destructive and absolute in _PAYLOAD_MANIFEST_FILES:
+                return
             # /proc/<pid>/fd/N is descriptor inspection (deleted-WAL holder scans stat the magic
             # link to compare inode identity); resolving it names whatever file that fd holds,
             # which is not I/O against the home.

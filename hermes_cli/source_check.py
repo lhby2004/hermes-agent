@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
+import socket
 import subprocess
 import time
 from dataclasses import dataclass
@@ -25,6 +27,39 @@ UPDATE_AVAILABLE_NO_COUNT = -1
 _UPDATE_CHECK_CACHE_SECONDS = 24 * 3600
 _UPDATE_CHECK_FAILURE_CACHE_SECONDS = 3600
 _RUNTIME_LOOKUP_SECONDS = 8.0
+
+# A socket timeout bounds one read, not the request (#155862, #169180). The compare
+# endpoint answers with one JSON document whose size grows with the number of
+# commits between the two revisions, and this host's link to api.github.com
+# delivers it at a few hundred KiB per second at best and stalls outright at
+# worst: a 2 MiB document took 105 s and was still truncated when it arrived.
+# `urlopen(timeout=...)` bounds one socket operation, so a document that keeps
+# trickling in keeps the call alive for as long as it takes -- the measured
+# `hermes --version` cost was 86 s (99.5 s of it inside the compare call), and
+# the Desktop's 15 s version probe timed out twice on the same call.
+#
+# Two bounds fix it, and neither changes what the caller learns:
+#   * a total wall-clock deadline for the whole request, so the check finishes
+#     with the answer it can get instead of with whatever the link managed;
+#   * a bounded prefix read, because the compare document carries the four
+#     fields this check needs ("status", "ahead_by", "behind_by",
+#     "total_commits") in its first few KiB, while the megabytes after them are
+#     the commit list this check does not use.
+#
+# The prefix is a ceiling, not a promise: a document that ends before it is
+# read whole parses as usual.
+_COMPARE_DEADLINE_SECONDS = 20.0
+_COMPARE_METADATA_SECONDS = 8.0
+_COMPARE_COMMITS_SECONDS = 10.0
+_COMPARE_READ_TIMEOUT_SECONDS = 3.0
+_COMPARE_PREFIX_BYTES = 256 * 1024
+_COMPARE_METADATA_KEYS = ("status", "ahead_by", "behind_by", "total_commits")
+# The compare document carries a file list that dwarfs everything else (measured:
+# 1.3 MB of it for a 1938-commit comparison) and nothing in this check reads it.
+# ``per_page`` bounds the commit list, which is what the caller does display --
+# web_routers/actions.py takes the first 20 rows -- and it is also what keeps the
+# part of the document this check reads inside its first hundred KiB.
+_COMPARE_PER_PAGE = 20
 
 
 def _quiet(fn, default=None):
@@ -136,33 +171,42 @@ def _is_full_sha(value: Optional[str]) -> bool:
     return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdefABCDEF" for c in value)
 
 
-def _github_compare(current_rev: str, target_rev: str, repository: str = OFFICIAL_REPOSITORY) -> Optional[dict]:
+def _github_compare(current_rev: str, target_rev: str, repository: str = OFFICIAL_REPOSITORY,
+                    deadline: Optional[float] = None) -> Optional[dict]:
     # Do not memoize this separately: force must bypass failed AND successful network results.
     if not (_is_full_sha(current_rev) and _is_full_sha(target_rev)):
         return None
-    payload = _quiet(lambda: json.loads(_request(
-        f"https://api.github.com/repos/{repository}/compare/{current_rev}...{target_rev}")))
+    if deadline is None:
+        deadline = time.monotonic() + _COMPARE_DEADLINE_SECONDS
+    payload = _quiet(lambda: _compare_document(
+        f"https://api.github.com/repos/{repository}/compare/{current_rev}...{target_rev}"
+        f"?per_page={_COMPARE_PER_PAGE}", deadline))
     return payload if isinstance(payload, dict) else None
 
 
-def _github_compare_behind(current_rev: str, target_rev: str, repository: str = OFFICIAL_REPOSITORY) -> Optional[int]:
-    payload = _github_compare(current_rev, target_rev, repository)
+def _github_compare_behind(current_rev: str, target_rev: str, repository: str = OFFICIAL_REPOSITORY,
+                           deadline: Optional[float] = None) -> Optional[int]:
+    payload = _github_compare(current_rev, target_rev, repository, deadline)
     ahead = payload.get("ahead_by") if payload else None
     return ahead if isinstance(ahead, int) and not isinstance(ahead, bool) and ahead >= 0 else None
 
 
-def _request(url: str, accept: str = "application/vnd.github+json") -> str:
+def _request(url: str, accept: str = "application/vnd.github+json",
+             deadline: Optional[float] = None) -> str:
     """GET an api.github.com resource with the credential ladder in hermes_cli.github_api.
 
     A token GitHub rejects drops this request to anonymous rather than failing the
     check on a stale credential: 401, or a 403 that is not a spent rate limit (a
     suspended or restricted account's token, still printed by ``gh auth token``, #134335).
+
+    *deadline* is an absolute ``time.monotonic()`` instant: the whole request must
+    finish by then, not merely each socket operation.
     """
     from hermes_cli.github_api import github_token
 
     token = github_token()
     try:
-        return _request_with(url, accept, token)
+        return _request_with(url, accept, token, deadline)
     except urllib.error.HTTPError as exc:
         spent = exc.headers is not None and exc.headers.get("x-ratelimit-remaining") == "0"
         if token is None or exc.code not in (401, 403) or spent:
@@ -170,19 +214,196 @@ def _request(url: str, accept: str = "application/vnd.github+json") -> str:
             raise
         logger.debug("GitHub rejected the configured token; retrying anonymously")
     try:
-        return _request_with(url, accept, None)
+        return _request_with(url, accept, None, deadline)
     except urllib.error.HTTPError as exc:
         exc.hermes_authenticated = False
         raise
 
 
-def _request_with(url: str, accept: str, token: str | None) -> str:
+def _socket_timeout(deadline: Optional[float]) -> float:
+    """The per-operation timeout left inside *deadline*.
+
+    Bounded at 10 s, and at ``_COMPARE_READ_TIMEOUT_SECONDS`` when a deadline is
+    set: a stalled read must cost a moment, not the whole budget, or the first
+    stall ends the request with whatever had arrived instead of the rest.
+    """
+    if deadline is None:
+        return 10.0
+    remaining = deadline - time.monotonic()
+    return max(0.5, min(_COMPARE_READ_TIMEOUT_SECONDS, remaining))
+
+
+def _request_with(url: str, accept: str, token: str | None,
+                  deadline: Optional[float] = None) -> str:
     headers = {"Accept": accept, "User-Agent": "hermes-update-check"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=10) as response:
+    with urllib.request.urlopen(req, timeout=_socket_timeout(deadline)) as response:
         return response.read(2 * 1024 * 1024).decode("utf-8-sig").strip()
+
+
+def _compare_metadata(text: str) -> dict:
+    """The compare document's four scalar fields, read from a possibly truncated prefix.
+
+    The compare document puts ``status``, ``ahead_by``, ``behind_by`` and
+    ``total_commits`` ahead of its commit list, so they can be read from a prefix
+    that never contains the whole document. Only the region before the commit
+    list is scanned, so a field name that also occurs inside a commit entry
+    cannot be mistaken for the top-level one.
+    """
+    head = text.split('"commits":', 1)[0]
+    found: dict = {}
+    for key in _COMPARE_METADATA_KEYS:
+        match = re.search(
+            rf'"{re.escape(key)}"\s*:\s*("(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null)',
+            head,
+        )
+        if not match:
+            continue
+        try:
+            found[key] = json.loads(match.group(1))
+        except ValueError:
+            continue
+    return found
+
+
+def _compare_commits_end(text: str) -> Optional[int]:
+    """The byte just past the end of the top-level ``commits`` array, or None.
+
+    The array is found by scanning for the bracket that closes it, so a ``]``
+    inside a commit message cannot end it early.
+    """
+    marker = text.find('"commits":')
+    if marker < 0:
+        return None
+    start = text.find("[", marker)
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
+
+
+def _compare_document(url: str, deadline: Optional[float]) -> Optional[dict]:
+    """The compare document, bounded by *deadline* and by a byte ceiling.
+
+    The document grows with the number of commits between the two revisions, and
+    this host's link to api.github.com delivers it slowly and intermittently: a
+    2 MiB document took 105 s and arrived truncated. Only its head is read,
+    because only its head is used:
+
+    * the four fields the count needs -- ``status``, ``ahead_by``, ``behind_by``,
+      ``total_commits`` -- sit at bytes 8709 to 8756, ahead of the commit list;
+    * the commit list the caller displays starts at 8777 and ends around 97500
+      for a 20-entry list;
+    * the file list that follows it is 1.3 MB of diff content that nothing here
+      reads, and it is what made the old full-document read cost 86 s.
+
+    So the read stops as soon as the commit list is complete, and the text is
+    reassembled from the metadata and the commit list rather than parsed as one
+    whole document. A document that arrived whole is parsed as it is. A document
+    that did not still yields the metadata recovered from the prefix, so the
+    count stays exact even when the commit list is missing.
+    """
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "hermes-update-check"}
+    try:
+        from hermes_cli.github_api import github_token
+
+        token = github_token()
+    except Exception:
+        token = None
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    buffer = bytearray()
+    metadata: dict = {}
+    metadata_deadline = time.monotonic() + _COMPARE_METADATA_SECONDS
+    commits_deadline = None
+    try:
+        with urllib.request.urlopen(req, timeout=_socket_timeout(deadline)) as response:
+            while len(buffer) < _COMPARE_PREFIX_BYTES:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    break
+                limit = metadata_deadline if commits_deadline is None else commits_deadline
+                if now >= limit:
+                    break
+                try:
+                    chunk = response.read1(32 * 1024) if hasattr(response, "read1") else response.read(32 * 1024)
+                except TimeoutError:
+                    # A stalled read is not the end of the request: the link
+                    # pauses and resumes. Keep what arrived and try again while
+                    # the deadline allows.
+                    continue
+                if not chunk:
+                    break
+                buffer.extend(chunk)
+                if metadata:
+                    continue
+                text = bytes(buffer).decode("utf-8-sig", "replace")
+                if '"commits":' not in text:
+                    continue
+                metadata = _compare_metadata(text)
+                if not all(key in metadata for key in _COMPARE_METADATA_KEYS):
+                    continue
+                # The metadata is complete; what follows is the commit list,
+                # which the caller does display.
+                commits_deadline = time.monotonic() + _COMPARE_COMMITS_SECONDS
+                end = _compare_commits_end(text)
+                if end is not None:
+                    break
+    except Exception as exc:
+        logger.debug("The compare document could not be read: %s", exc)
+    text = bytes(buffer).decode("utf-8-sig", "replace")
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+        return payload if isinstance(payload, dict) else None
+    except ValueError:
+        pass
+    if not metadata:
+        metadata = _compare_metadata(text)
+    ahead = metadata.get("ahead_by")
+    if not isinstance(ahead, int) or isinstance(ahead, bool):
+        return None
+    # The document did not arrive whole. Rebuild the part that did: the
+    # metadata and, if it completed, the commit list.
+    end = _compare_commits_end(text)
+    if end is not None:
+        marker = text.find('"commits":')
+        head = text[:marker].rstrip()
+        head = head.removesuffix(",")
+        try:
+            payload = json.loads(f'{head}, "commits":{text[text.find("[", marker):end]}}}')
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("commits"), list):
+            logger.debug("The compare document was truncated; rebuilt its head and commit list")
+            return payload
+    logger.debug("The compare document was truncated; recovered its metadata from the prefix")
+    return metadata
+
 
 
 def _branch_tip(repository: str | None, branch: str, root: Path, git: str,
@@ -579,13 +800,13 @@ def _unhealable_reason(co: _Checkout, branch: str) -> Optional[str]:
     return "unmerged"  # Unknown merge state keeps the branch.
 
 
-def _behind_count(co: _Checkout, target: str) -> tuple[int, list[dict]]:
+def _behind_count(co: _Checkout, target: str, deadline: Optional[float] = None) -> tuple[int, list[dict]]:
     """``(behind, commits)`` for ``target``: local ancestry first, then the GitHub compare API."""
     if co.head == target or (_commit_is_local(co, target) and _git_ok(
             ["merge-base", "--is-ancestor", target, co.head], cwd=co.root, git=co.git)):
         return 0, []
     if co.repository:
-        payload = _github_compare(co.head, target, co.repository)
+        payload = _github_compare(co.head, target, co.repository, deadline)
         ahead = (payload or {}).get("ahead_by")
         if isinstance(ahead, int) and not isinstance(ahead, bool) and ahead >= 0:
             return ahead, (_quiet(lambda: _commits(payload), []) if ahead else [])
@@ -593,7 +814,8 @@ def _behind_count(co: _Checkout, target: str) -> tuple[int, list[dict]]:
 
 
 def _check_branch(result: dict, co: _Checkout, selected_branch: str, *,
-                  heal: Optional[tuple[Path, dict]]) -> None:
+                  heal: Optional[tuple[Path, dict]],
+                  deadline: Optional[float] = None) -> None:
     """Compare the checkout with ``selected_branch``'s remote tip, falling back to main if it was deleted."""
     result["branch"] = selected_branch
     remote = _branch_remote(co, selected_branch)
@@ -615,7 +837,7 @@ def _check_branch(result: dict, co: _Checkout, selected_branch: str, *,
                       message=f"Could not resolve the remote branch tip: {failure}" if failure
                       else "Could not resolve the remote branch tip.")
         return
-    behind, commits = _behind_count(co, target)
+    behind, commits = _behind_count(co, target, deadline)
     result["commits"] = commits
     result.update(targetSha=target, behind=behind, updateAvailable=behind != 0)
 

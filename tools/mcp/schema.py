@@ -442,6 +442,12 @@ def get_cached_entry(server_name: str, fingerprint: str) -> Optional[dict]:
     written_at = entry.get("written_at")
     expired = (
         isinstance(ttl_ms, (int, float))
+        # A non-positive TTL is the SDK's "no hint" default (ListToolsResult.ttl_ms
+        # defaults to 0), not a zero deadline. Reading it as a literal deadline makes
+        # ``age >= 0`` true on every read, so the entry is always a miss: the cache
+        # never serves, and a ``lazy: true`` server falls back to an eager connect on
+        # every boot -- the exact cost the lazy path exists to avoid.
+        and float(ttl_ms) > 0
         and isinstance(written_at, (int, float))
         and (time.time() - written_at) * 1000.0 >= float(ttl_ms)
     )
@@ -458,7 +464,7 @@ def write_cache_entry(
     cache_scope: Optional[str] = None,
 ) -> None:
     entry: dict[str, Any] = {"fingerprint": fingerprint, "tools": tools, "utility_tools": utility_tools or []}
-    if isinstance(ttl_ms, (int, float)):
+    if isinstance(ttl_ms, (int, float)) and float(ttl_ms) > 0:
         entry["ttl_ms"] = ttl_ms
         entry["written_at"] = time.time()
     if cache_scope:

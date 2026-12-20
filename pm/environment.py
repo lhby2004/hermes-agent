@@ -474,8 +474,26 @@ class PythonEnvironment:
         with tempfile.TemporaryDirectory(prefix="pm-uv-config-") as config:
             env.update(XDG_CONFIG_HOME=config, XDG_CONFIG_DIRS=config)
             command = [native(self.uv), *map(native, args)]
-            if self.no_config and "--no-config" not in command:
-                command.append("--no-config")
+            if self.no_config:
+                # `--no-config` tells uv to discover NO configuration file, and that
+                # includes the PROJECT's own pyproject.toml -- so the project's
+                # `[tool.uv] exclude-newer` disappears. When that setting is a
+                # RELATIVE span (the repo locks with `exclude-newer = "3 days"`,
+                # recorded in uv.lock as `exclude-newer-span = "P3D"`), uv then
+                # re-anchors the span to today, re-resolves, and the lock no
+                # longer matches: `uv sync --locked` fails with "the lockfile at
+                # uv.lock needs to be updated" -- and the PM runtime staging
+                # (pm/runtime_stage.py) copies the ROOT pyproject.toml + uv.lock
+                # into its snapshot, so every runtime build after the quarantine
+                # window moves fails. The isolation `--no-config` provides is
+                # "no ambient USER config", which is reachable by pointing uv at
+                # an empty config home instead: XDG_CONFIG_HOME/XDG_CONFIG_DIRS
+                # for the POSIX layout and APPDATA for the Windows one (uv reads
+                # %APPDATA%\uv\uv.toml there). The project's pyproject.toml stays
+                # discoverable, so its exclude-newer still applies and the lock
+                # validates, while a user-level uv.toml is still ignored.
+                env["APPDATA"] = config
+                env["LOCALAPPDATA"] = config
             if self.offline:
                 command.append("--offline")
             try:

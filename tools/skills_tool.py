@@ -662,10 +662,22 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
 
 # (support dir, globs, recursive, files only) — order is the linked_files key order.
 _LINKED_FILE_SPECS = (
-    ("references", ["*.md"], False, False),
-    ("templates", ["*.md", "*.py", "*.yaml", "*.yml", "*.json", "*.tex", "*.sh"], True, False),
+    # references: recursive, and not markdown-only. Skills cite references/*.md
+    # under subdirectories (references/layouts/, references/topics/...) and ship
+    # non-markdown companions (.txt opt-in files, .xml task templates, .json
+    # indexes, .sql); a markdown-only, non-recursive spec left 93 of those files
+    # unreachable, so a SKILL.md could direct the agent at a file skill_view
+    # cannot return.
+    ("references", ["*.md", "*.txt", "*.xml", "*.json", "*.sql", "*.yaml", "*.yml"], True, False),
+    ("templates", ["*.md", "*.py", "*.yaml", "*.yml", "*.json", "*.tex", "*.sh",
+                   "*.html", "*.htm", "*.js", "*.mjs", "*.cjs", "*.ts", "*.tsx",
+                   "*.css", "*.sql"], True, False),
     ("assets", ["*"], True, True),
-    ("scripts", ["*.py", "*.sh", "*.bash", "*.js", "*.ts", "*.rb"], False, False))
+    # scripts: recursive, and including the extensions skills actually ship.
+    # .ps1 (Windows task registration), .mjs and .py (Python helpers) were all
+    # cited by SKILL.md bodies and returned nothing.
+    ("scripts", ["*.py", "*.sh", "*.bash", "*.js", "*.mjs", "*.cjs", "*.ts",
+                 "*.rb", "*.ps1"], True, False))
 
 
 def _skill_linked_files(skill_dir: Optional[Path]) -> dict:
@@ -678,7 +690,9 @@ def _skill_linked_files(skill_dir: Optional[Path]) -> dict:
         found = [
             f.relative_to(skill_dir).as_posix() for g in globs if base.exists()
             for f in (base.rglob(g) if recursive else base.glob(g))
-            if not files_only or f.is_file()]
+            if not files_only or f.is_file()
+            # __pycache__ and .pyc are build artefacts, never skill content
+            if "__pycache__" not in f.parts and f.suffix != ".pyc"]
         if found:
             files[sub] = found
     return files
